@@ -17,6 +17,7 @@ const errMissingSettings = "the provider's azuresql settings (server, access_tok
 type providerData struct {
 	azuresql *azureSQL
 	acme     *acmeAccess
+	arm      *armAccess
 }
 
 // azureSQL is the Azure SQL area of the provider data: a client, or the reason there is

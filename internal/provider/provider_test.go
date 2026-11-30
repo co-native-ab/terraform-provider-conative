@@ -119,11 +119,12 @@ func unknownConfig(t *testing.T, server, token tftypes.Value) provider.Configure
 		"key_vault_access_token": tftypes.String, "resource_manager_access_token": tftypes.String,
 		"dns_propagation_check": tftypes.Bool, "dns_propagation_timeout": tftypes.String,
 	}}
-	root := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"azuresql": objType, "acme": acmeType}}
+	root := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"azuresql": objType, "acme": acmeType, "arm": armConfigType}}
 	return provider.ConfigureRequest{Config: tfsdk.Config{
 		Schema: resp.Schema,
 		Raw: tftypes.NewValue(root, map[string]tftypes.Value{
 			"acme": tftypes.NewValue(acmeType, nil),
+			"arm":  tftypes.NewValue(armConfigType, nil),
 			"azuresql": tftypes.NewValue(objType, map[string]tftypes.Value{
 				"server": server, "access_token": token, "retry_timeout": tftypes.NewValue(tftypes.String, nil),
 			}),
@@ -202,7 +203,7 @@ func acmeConfigWith(t *testing.T, kv, rm, check, timeout tftypes.Value, block bo
 		"key_vault_access_token": tftypes.String, "resource_manager_access_token": tftypes.String,
 		"dns_propagation_check": tftypes.Bool, "dns_propagation_timeout": tftypes.String,
 	}}
-	root := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"azuresql": sqlType, "acme": acmeType}}
+	root := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"azuresql": sqlType, "acme": acmeType, "arm": armConfigType}}
 	acmeValue := tftypes.NewValue(acmeType, nil)
 	if block {
 		acmeValue = tftypes.NewValue(acmeType, map[string]tftypes.Value{
@@ -211,7 +212,7 @@ func acmeConfigWith(t *testing.T, kv, rm, check, timeout tftypes.Value, block bo
 		})
 	}
 	return provider.ConfigureRequest{Config: tfsdk.Config{Schema: resp.Schema, Raw: tftypes.NewValue(root, map[string]tftypes.Value{
-		"azuresql": tftypes.NewValue(sqlType, nil), "acme": acmeValue,
+		"azuresql": tftypes.NewValue(sqlType, nil), "acme": acmeValue, "arm": tftypes.NewValue(armConfigType, nil),
 	})}}
 }
 

@@ -27,18 +27,21 @@ type conativeProvider struct {
 	// values; only tests in this package construct a provider with others, so that no
 	// setting or environment variable can redirect a token.
 	acmeEnv acmeEnv
+	// armEnv does the same for the arm area.
+	armEnv armEnv
 }
 
 // New returns a provider factory for the given provider version.
 func New(version string) func() provider.Provider {
 	return func() provider.Provider {
-		return &conativeProvider{version: version, acmeEnv: productionACMEEnv()}
+		return &conativeProvider{version: version, acmeEnv: productionACMEEnv(), armEnv: productionARMEnv()}
 	}
 }
 
 type providerModel struct {
 	AzureSQL types.Object `tfsdk:"azuresql"`
 	ACME     types.Object `tfsdk:"acme"`
+	ARM      types.Object `tfsdk:"arm"`
 }
 
 type azureSQLModel struct {
@@ -58,9 +61,12 @@ func (p *conativeProvider) Schema(_ context.Context, _ provider.SchemaRequest, r
 			"The first area is Azure SQL Database: Microsoft Entra principals as contained database users, " +
 			"their role memberships and their permissions. " +
 			"The second is ACME: certificates from an ACME certificate authority such as Let's Encrypt, " +
-			"issued into Azure Key Vault with DNS-01 challenges in Azure DNS or Cloudflare.",
+			"issued into Azure Key Vault with DNS-01 challenges in Azure DNS or Cloudflare. " +
+			"The third is Azure Resource Manager: Allow rules in shared network security groups that pick their own " +
+			"priority.",
 		Attributes: map[string]schema.Attribute{
 			"acme": acmeSettingsSchema(),
+			"arm":  armSettingsSchema(),
 			"azuresql": schema.SingleNestedAttribute{
 				Description: "Settings for Azure SQL Database resources and data sources. " +
 					"Required only when one of them is used.",
@@ -135,7 +141,7 @@ func (p *conativeProvider) Configure(ctx context.Context, req provider.Configure
 		access = newAzureSQL(settings, resp)
 	}
 
-	data := &providerData{azuresql: access, acme: p.configureACME(ctx, cfg.ACME, resp)}
+	data := &providerData{azuresql: access, acme: p.configureACME(ctx, cfg.ACME, resp), arm: p.configureARM(ctx, cfg.ARM, resp)}
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -181,6 +187,8 @@ func (p *conativeProvider) Resources(_ context.Context) []func() resource.Resour
 		NewDatabasePermissionResource,
 		NewACMERegistrationResource,
 		NewACMECertificateResource,
+		NewARMNSGInboundAllowRuleResource,
+		NewARMNSGOutboundAllowRuleResource,
 	}
 }
 
