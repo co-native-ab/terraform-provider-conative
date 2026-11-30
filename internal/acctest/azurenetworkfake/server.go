@@ -49,6 +49,7 @@ type failure struct {
 type operation struct {
 	code string
 	slow bool
+	lost bool
 }
 
 // Server is the fake.
@@ -64,12 +65,13 @@ type Server struct {
 	ops       map[string]*operation
 	opSeq     int
 	failNext  []failure
-	busy      bool
+	busy      int
 	throttle  bool
 	drop      bool
 	beforePut func()
 	failOp    string
 	slowOp    bool
+	loseOp    bool
 }
 
 // Start serves the fake over HTTPS. Only requests with the bearer token are accepted.
@@ -232,8 +234,9 @@ func (s *Server) FailNext(method string, status int, code string) {
 	s.failNext = append(s.failNext, failure{method: method, status: status, code: code})
 }
 
-// Busy makes the next write answer 409 AnotherOperationInProgress.
-func (s *Server) Busy() { s.mu.Lock(); s.busy = true; s.mu.Unlock() }
+// Busy makes the next write answer 409 AnotherOperationInProgress. Each call adds one
+// such answer, so n calls make the next n writes answer it.
+func (s *Server) Busy() { s.mu.Lock(); s.busy++; s.mu.Unlock() }
 
 // Throttle makes the next write answer 429.
 func (s *Server) Throttle() { s.mu.Lock(); s.throttle = true; s.mu.Unlock() }
@@ -253,12 +256,16 @@ func (s *Server) FailOperation(code string) { s.mu.Lock(); s.failOp = code; s.mu
 // first poll.
 func (s *Server) SlowOperation() { s.mu.Lock(); s.slowOp = true; s.mu.Unlock() }
 
+// LoseOperation makes the next operation answer 404 on every poll, as an operation
+// Azure no longer knows would.
+func (s *Server) LoseOperation() { s.mu.Lock(); s.loseOp = true; s.mu.Unlock() }
+
 // Reset removes every group and clears every control.
 func (s *Server) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nsgs = map[string]*nsg{}
-	s.failNext, s.busy, s.throttle, s.drop, s.beforePut, s.failOp, s.slowOp = nil, false, false, false, nil, "", false
+	s.failNext, s.busy, s.throttle, s.drop, s.beforePut, s.failOp, s.slowOp, s.loseOp = nil, 0, false, false, nil, "", false, false
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -315,8 +322,8 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.Method != http.MethodGet && s.busy {
-		s.busy = false
+	if r.Method != http.MethodGet && s.busy > 0 {
+		s.busy--
 		apiError(w, http.StatusConflict, "AnotherOperationInProgress", "another operation is in progress on the network security group")
 		return
 	}
@@ -359,8 +366,8 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 func (s *Server) newOperation(w http.ResponseWriter, r *http.Request, code string) {
 	s.opSeq++
 	id := strconv.Itoa(s.opSeq)
-	s.ops[id] = &operation{code: code, slow: s.slowOp}
-	s.slowOp = false
+	s.ops[id] = &operation{code: code, slow: s.slowOp, lost: s.loseOp}
+	s.slowOp, s.loseOp = false, false
 	w.Header().Set("Azure-AsyncOperation", "https://"+r.Host+"/operations/"+id+"?api-version="+APIVersion)
 }
 
@@ -451,7 +458,7 @@ func (s *Server) operation(w http.ResponseWriter, id string) {
 	defer s.mu.Unlock()
 	op := s.ops[id]
 	switch {
-	case op == nil:
+	case op == nil || op.lost:
 		apiError(w, http.StatusNotFound, "NotFound", "no such operation")
 	case op.slow:
 		op.slow = false

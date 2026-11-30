@@ -27,8 +27,9 @@ const (
 	maxResponse = 4 << 20
 
 	// defaultPoll is the pause between two polls of an operation when Azure does not
-	// say how long to wait; maxPoll caps what Azure asks for.
+	// say how long to wait; minPoll and maxPoll bound what Azure asks for.
 	defaultPoll = 2 * time.Second
+	minPoll     = time.Second
 	maxPoll     = 10 * time.Second
 
 	// transportAttempts bounds how often one request is sent when the connection fails
@@ -53,10 +54,14 @@ type APIError struct {
 	Status  int
 	Code    string
 	Message string
+	// poll is set for an error answer to a poll of an operation.
+	poll bool
 }
 
 func (e *APIError) Error() string {
 	switch {
+	case e.poll:
+		return fmt.Sprintf("Azure Resource Manager answered %d %s to a poll of the operation: %s", e.Status, e.Code, e.Message)
 	case e.Status == 0:
 		return fmt.Sprintf("the Azure Resource Manager operation failed with %s: %s", e.Code, e.Message)
 	case e.Code != "":
@@ -66,9 +71,10 @@ func (e *APIError) Error() string {
 	}
 }
 
-// Is makes a 404 answer match ErrNotFound.
+// Is makes a 404 answer match ErrNotFound, unless it answered a poll of an operation:
+// that 404 says nothing about the resource.
 func (e *APIError) Is(target error) bool {
-	return target == ErrNotFound && e.Status == http.StatusNotFound
+	return target == ErrNotFound && e.Status == http.StatusNotFound && !e.poll
 }
 
 // SubResource is a reference to another resource by ID.
@@ -312,7 +318,8 @@ func (c *Client) PutRule(ctx context.Context, ruleID string, p RuleProperties) e
 // DeleteRule deletes a rule and waits for the operation to finish. With ifMatch set,
 // the delete happens only while the etag is that value. It reports whether Azure had a
 // rule to delete: a missing rule answers 204 and returns false with no error, while a
-// missing group answers 404 and returns an error matching ErrNotFound.
+// missing group answers 404 and returns an error matching ErrNotFound. A 404 to a poll
+// of the delete's operation does not match ErrNotFound.
 func (c *Client) DeleteRule(ctx context.Context, ruleID, ifMatch string) (bool, error) {
 	var headers map[string]string
 	if ifMatch != "" {
@@ -348,6 +355,10 @@ func (c *Client) wait(ctx context.Context, r response) error {
 		}
 		p, err := c.do(ctx, http.MethodGet, pollURL, pollTemplate, nil, nil)
 		if err != nil {
+			var ae *APIError
+			if errors.As(err, &ae) {
+				ae.poll = true
+			}
 			return err
 		}
 		pause = retryAfter(p.header)
@@ -390,11 +401,12 @@ func (c *Client) checkPollURL(raw string) error {
 	return nil
 }
 
-// retryAfter reads the pause Azure asks for, in seconds, capped at maxPoll.
+// retryAfter reads the pause Azure asks for, in seconds, between minPoll and maxPoll;
+// defaultPoll when the header is missing, negative or not a number.
 func retryAfter(h http.Header) time.Duration {
 	s, err := strconv.Atoi(strings.TrimSpace(h.Get("Retry-After")))
 	if err != nil || s < 0 {
 		return defaultPoll
 	}
-	return min(time.Duration(s)*time.Second, maxPoll)
+	return max(minPoll, min(time.Duration(s)*time.Second, maxPoll))
 }

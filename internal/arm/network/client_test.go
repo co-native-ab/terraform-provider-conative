@@ -20,17 +20,19 @@ import (
 const token = "eyJ-a-network-client-test-token"
 
 // rewriter lets a test change an answer before the client sees it, and records the hosts
-// requests went to.
+// and URLs requests went to.
 type rewriter struct {
 	base    http.RoundTripper
 	mu      sync.Mutex
 	hosts   []string
+	urls    []string
 	rewrite func(*http.Response)
 }
 
 func (rw *rewriter) RoundTrip(r *http.Request) (*http.Response, error) {
 	rw.mu.Lock()
 	rw.hosts = append(rw.hosts, r.URL.Host)
+	rw.urls = append(rw.urls, r.URL.String())
 	f := rw.rewrite
 	rw.mu.Unlock()
 	resp, err := rw.base.RoundTrip(r)
@@ -99,6 +101,21 @@ func TestNewRefusesPlainHTTP(t *testing.T) {
 func TestRequestsCarryVersionAndOnlyTheirConditions(t *testing.T) {
 	f := start(t)
 	ctx := context.Background()
+	// Every write's operation URL gets an opaque query value, so that a poll proves it
+	// follows the URL exactly as Azure gave it.
+	var announced []string
+	f.rw.rewrite = func(r *http.Response) {
+		for _, h := range []string{"Azure-AsyncOperation", "Location"} {
+			if v := r.Header.Get(h); v != "" {
+				r.Header.Set(h, v+"&opaque=a%2Fb")
+			}
+		}
+		if v := r.Header.Get("Azure-AsyncOperation"); v != "" {
+			announced = append(announced, v)
+		} else if v := r.Header.Get("Location"); v != "" {
+			announced = append(announced, v)
+		}
+	}
 	rule := f.nsg + "/securityRules/web"
 	if err := f.client.CreateRule(ctx, rule, props(100)); err != nil {
 		t.Fatal(err)
@@ -129,13 +146,26 @@ func TestRequestsCarryVersionAndOnlyTheirConditions(t *testing.T) {
 	}
 
 	entries := f.srv.Journal.Since(0)
+	if len(f.rw.urls) != len(entries) {
+		t.Fatalf("%d requests sent, %d served", len(f.rw.urls), len(entries))
+	}
 	var methods []string
-	for _, e := range entries {
+	polls := 0
+	for i, e := range entries {
 		methods = append(methods, e.String())
-		if e.APIVersion != network.APIVersion {
+		poll := strings.HasPrefix(e.Path, "/operations/")
+		if poll {
+			// a poll follows the operation URL unchanged, on the base host
+			if polls >= len(announced) || f.rw.urls[i] != announced[polls] {
+				t.Errorf("poll %d went to %s, want the operation URL unchanged (announced %v)", polls, f.rw.urls[i], announced)
+			}
+			if f.rw.hosts[i] != strings.TrimPrefix(f.srv.URL, "https://") {
+				t.Errorf("poll %s went to the host %s", e, f.rw.hosts[i])
+			}
+			polls++
+		} else if e.APIVersion != network.APIVersion {
 			t.Errorf("%s has api-version %q", e, e.APIVersion)
 		}
-		poll := strings.HasPrefix(e.Path, "/operations/")
 		switch {
 		case e.Method == http.MethodGet && (e.IfNoneMatch != "" || e.IfMatch != ""):
 			t.Errorf("read or poll %s carries a condition (If-None-Match %q, If-Match %q)", e, e.IfNoneMatch, e.IfMatch)
@@ -146,6 +176,9 @@ func TestRequestsCarryVersionAndOnlyTheirConditions(t *testing.T) {
 		case poll && e.Method != http.MethodGet:
 			t.Errorf("poll %s is not a GET", e)
 		}
+	}
+	if polls != 3 || len(announced) != 3 {
+		t.Errorf("%d polls, %d operation URLs announced", polls, len(announced))
 	}
 	// create, poll, get, put, poll, get group, conditional delete, poll, delete of a missing rule
 	want := []string{"PUT", "GET", "GET", "PUT", "GET", "GET", "DELETE", "GET", "DELETE"}
@@ -202,6 +235,39 @@ func TestNotFoundAndErrors(t *testing.T) {
 	}
 }
 
+// A 404 from an operation poll says nothing about the rule or its group, so it never
+// matches ErrNotFound; only the answer to the request itself can.
+func TestLostOperationIsNotNotFound(t *testing.T) {
+	f := start(t)
+	ctx := context.Background()
+	rule := f.nsg + "/securityRules/a"
+	for name, write := range map[string]func() error{
+		"create": func() error { return f.client.CreateRule(ctx, rule, props(100)) },
+		"update": func() error { return f.client.PutRule(ctx, rule, props(100)) },
+		"delete": func() error { _, err := f.client.DeleteRule(ctx, rule, ""); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			if name == "delete" {
+				if err := f.client.PutRule(ctx, rule, props(100)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.srv.LoseOperation()
+			err := write()
+			var ae *network.APIError
+			if !errors.As(err, &ae) || ae.Status != http.StatusNotFound {
+				t.Fatalf("got %v", err)
+			}
+			if errors.Is(err, network.ErrNotFound) {
+				t.Errorf("a 404 from the operation poll matches ErrNotFound: %v", err)
+			}
+			if !strings.Contains(err.Error(), "operation") {
+				t.Errorf("text %q does not say the operation was not found", err.Error())
+			}
+		})
+	}
+}
+
 func TestFailedOperationCarriesItsCode(t *testing.T) {
 	f := start(t)
 	f.srv.FailOperation("InvalidRequestFormat")
@@ -238,6 +304,22 @@ func TestPollingHonoursRetryAfterWithinBounds(t *testing.T) {
 	}
 	if len(f.sleeps.all) != 1 || f.sleeps.all[0] != 10*time.Second {
 		t.Errorf("pauses %v, want the cap of 10s", f.sleeps.all)
+	}
+
+	// a pause Azure asks for is never shorter than a second
+	for header, want := range map[string]time.Duration{"0": time.Second, "-5": 2 * time.Second, "soon": 2 * time.Second, "1": time.Second} {
+		f.rw.rewrite = func(r *http.Response) {
+			if r.Request.Method == http.MethodPut {
+				r.Header.Set("Retry-After", header)
+			}
+		}
+		f.sleeps.all = nil
+		if err := f.client.PutRule(context.Background(), f.nsg+"/securityRules/a", props(100)); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.sleeps.all) != 1 || f.sleeps.all[0] != want {
+			t.Errorf("Retry-After %q: pauses %v, want %v", header, f.sleeps.all, want)
+		}
 	}
 }
 

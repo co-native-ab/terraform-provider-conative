@@ -212,6 +212,18 @@ func TestControlsFireOnce(t *testing.T) {
 		t.Errorf("slow operation, second poll: %v", body)
 	}
 
+	h.srv.LoseOperation()
+	resp, _ = h.do(http.MethodPut, h.nsg+"/securityRules/b", nil, ruleBody("Inbound", 101))
+	op = strings.TrimPrefix(resp.Header.Get("Azure-AsyncOperation"), h.srv.URL)
+	if r, body := h.do(http.MethodGet, op, nil, nil); r.StatusCode != http.StatusNotFound || code(body) != "NotFound" {
+		t.Errorf("lost operation: %d %v", r.StatusCode, body)
+	}
+	resp, _ = h.do(http.MethodPut, h.nsg+"/securityRules/b", nil, ruleBody("Inbound", 101))
+	op = strings.TrimPrefix(resp.Header.Get("Azure-AsyncOperation"), h.srv.URL)
+	if _, body := h.do(http.MethodGet, op, nil, nil); body["status"] != "Succeeded" {
+		t.Errorf("the lost operation fired twice: %v", body)
+	}
+
 	ran := 0
 	h.srv.BeforePut(func() {
 		ran++
