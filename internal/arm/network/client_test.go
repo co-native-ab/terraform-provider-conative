@@ -1,0 +1,361 @@
+package network_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-log/tflogtest"
+
+	"github.com/co-native-ab/terraform-provider-conative/internal/acctest"
+	"github.com/co-native-ab/terraform-provider-conative/internal/acctest/azurenetworkfake"
+	"github.com/co-native-ab/terraform-provider-conative/internal/arm/network"
+)
+
+const token = "eyJ-a-network-client-test-token"
+
+// rewriter lets a test change an answer before the client sees it, and records the hosts
+// requests went to.
+type rewriter struct {
+	base    http.RoundTripper
+	mu      sync.Mutex
+	hosts   []string
+	rewrite func(*http.Response)
+}
+
+func (rw *rewriter) RoundTrip(r *http.Request) (*http.Response, error) {
+	rw.mu.Lock()
+	rw.hosts = append(rw.hosts, r.URL.Host)
+	f := rw.rewrite
+	rw.mu.Unlock()
+	resp, err := rw.base.RoundTrip(r)
+	if err == nil && f != nil {
+		f(resp)
+	}
+	return resp, err
+}
+
+type sleeps struct {
+	mu  sync.Mutex
+	all []time.Duration
+}
+
+func (s *sleeps) sleep(ctx context.Context, d time.Duration) error {
+	s.mu.Lock()
+	s.all = append(s.all, d)
+	s.mu.Unlock()
+	return ctx.Err()
+}
+
+type fixture struct {
+	srv    *azurenetworkfake.Server
+	client *network.Client
+	rw     *rewriter
+	sleeps *sleeps
+	nsg    string
+}
+
+func start(t *testing.T) fixture {
+	t.Helper()
+	certs, err := acctest.NewCerts(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := azurenetworkfake.Start(certs.Server, token)
+	t.Cleanup(srv.Close)
+	hc := certs.HTTPClient()
+	rw := &rewriter{base: hc.Transport}
+	hc.Transport = rw
+	c, err := network.New(srv.URL, token, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &sleeps{}
+	c.SetSleep(s.sleep)
+	return fixture{srv: srv, client: c, rw: rw, sleeps: s, nsg: srv.AddNSG("00000000-0000-0000-0000-000000000000", "network", "shared")}
+}
+
+func props(priority int64) network.RuleProperties {
+	return network.RuleProperties{
+		Priority: priority, Direction: "Inbound", Access: "Allow", Protocol: "Tcp",
+		SourcePortRange: "*", DestinationPortRanges: []string{"443", "8443"}, SourceAddressPrefix: "10.0.0.0/8",
+		DestinationApplicationSecurityGroups: []network.SubResource{{ID: "/subscriptions/x/resourceGroups/y/providers/Microsoft.Network/applicationSecurityGroups/web"}},
+	}
+}
+
+func TestNewRefusesPlainHTTP(t *testing.T) {
+	for _, u := range []string{"http://management.azure.com", "management.azure.com", "https://", ""} {
+		if _, err := network.New(u, token, nil); err == nil {
+			t.Errorf("New(%q) succeeded", u)
+		}
+	}
+}
+
+func TestRequestsCarryVersionAndOnlyTheirConditions(t *testing.T) {
+	f := start(t)
+	ctx := context.Background()
+	rule := f.nsg + "/securityRules/web"
+	if err := f.client.CreateRule(ctx, rule, props(100)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.client.GetRule(ctx, rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Properties.Priority != 100 || got.Properties.ProvisioningState != "Succeeded" || got.Etag == "" ||
+		len(got.Properties.DestinationPortRanges) != 2 || len(got.Properties.DestinationApplicationSecurityGroups) != 1 {
+		t.Errorf("rule read back: %+v", got)
+	}
+	if err := f.client.PutRule(ctx, rule, props(100)); err != nil {
+		t.Fatal(err)
+	}
+	nsg, err := f.client.GetNSG(ctx, f.nsg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nsg.Rules) != 1 || nsg.Etag == "" {
+		t.Errorf("group: %+v (default rules must be left out)", nsg)
+	}
+	if existed, err := f.client.DeleteRule(ctx, rule, nsg.Etag); err != nil || !existed {
+		t.Fatalf("conditional delete: %v %v", existed, err)
+	}
+	if existed, err := f.client.DeleteRule(ctx, rule, ""); err != nil || existed {
+		t.Fatalf("delete of a missing rule: %v %v", existed, err)
+	}
+
+	entries := f.srv.Journal.Since(0)
+	var methods []string
+	for _, e := range entries {
+		methods = append(methods, e.String())
+		if e.APIVersion != network.APIVersion {
+			t.Errorf("%s has api-version %q", e, e.APIVersion)
+		}
+		poll := strings.HasPrefix(e.Path, "/operations/")
+		switch {
+		case e.Method == http.MethodGet && (e.IfNoneMatch != "" || e.IfMatch != ""):
+			t.Errorf("read or poll %s carries a condition (If-None-Match %q, If-Match %q)", e, e.IfNoneMatch, e.IfMatch)
+		case e.Method == http.MethodPut && e.IfMatch != "":
+			t.Errorf("%s carries If-Match", e)
+		case e.Method == http.MethodDelete && e.IfNoneMatch != "":
+			t.Errorf("%s carries If-None-Match", e)
+		case poll && e.Method != http.MethodGet:
+			t.Errorf("poll %s is not a GET", e)
+		}
+	}
+	// create, poll, get, put, poll, get group, conditional delete, poll, delete of a missing rule
+	want := []string{"PUT", "GET", "GET", "PUT", "GET", "GET", "DELETE", "GET", "DELETE"}
+	if len(entries) != len(want) {
+		t.Fatalf("requests: %v", methods)
+	}
+	for i, e := range entries {
+		if e.Method != want[i] {
+			t.Fatalf("requests: %v", methods)
+		}
+	}
+	if entries[0].IfNoneMatch != "*" {
+		t.Error("the create does not carry If-None-Match: *")
+	}
+	if entries[3].IfNoneMatch != "" {
+		t.Error("the update carries If-None-Match")
+	}
+	if entries[6].IfMatch != nsg.Etag || entries[8].IfMatch != "" {
+		t.Errorf("If-Match: conditional delete %q, plain delete %q", entries[6].IfMatch, entries[8].IfMatch)
+	}
+}
+
+func TestNotFoundAndErrors(t *testing.T) {
+	f := start(t)
+	ctx := context.Background()
+	_, err := f.client.GetRule(ctx, f.nsg+"/securityRules/none")
+	if !errors.Is(err, network.ErrNotFound) {
+		t.Errorf("missing rule: %v", err)
+	}
+	gone := azurenetworkfake.NSGID("00000000-0000-0000-0000-000000000000", "network", "gone")
+	if _, err := f.client.GetNSG(ctx, gone); !errors.Is(err, network.ErrNotFound) {
+		t.Errorf("missing group: %v", err)
+	}
+	if _, err := f.client.DeleteRule(ctx, gone+"/securityRules/x", ""); !errors.Is(err, network.ErrNotFound) {
+		t.Errorf("delete in a missing group: %v", err)
+	}
+	if err := f.client.CreateRule(ctx, f.nsg+"/securityRules/a", props(100)); err != nil {
+		t.Fatal(err)
+	}
+	err = f.client.CreateRule(ctx, f.nsg+"/securityRules/b", props(100))
+	var ae *network.APIError
+	if !errors.As(err, &ae) || ae.Status != http.StatusBadRequest || ae.Code != "SecurityRuleConflict" || ae.Message == "" {
+		t.Errorf("conflict: %#v", err)
+	}
+	if errors.Is(err, network.ErrNotFound) {
+		t.Error("a 400 matches ErrNotFound")
+	}
+	if !strings.Contains(err.Error(), "400 SecurityRuleConflict") {
+		t.Errorf("text: %q", err.Error())
+	}
+	err = f.client.CreateRule(ctx, f.nsg+"/securityRules/A", props(101))
+	if !errors.As(err, &ae) || ae.Status != http.StatusPreconditionFailed {
+		t.Errorf("create of an existing name: %v", err)
+	}
+}
+
+func TestFailedOperationCarriesItsCode(t *testing.T) {
+	f := start(t)
+	f.srv.FailOperation("InvalidRequestFormat")
+	err := f.client.CreateRule(context.Background(), f.nsg+"/securityRules/a", props(100))
+	var ae *network.APIError
+	if !errors.As(err, &ae) || ae.Status != 0 || ae.Code != "InvalidRequestFormat" {
+		t.Fatalf("got %#v", err)
+	}
+	if !strings.Contains(err.Error(), "InvalidRequestFormat") {
+		t.Errorf("text: %q", err.Error())
+	}
+}
+
+func TestPollingHonoursRetryAfterWithinBounds(t *testing.T) {
+	f := start(t)
+	f.srv.SlowOperation()
+	if err := f.client.CreateRule(context.Background(), f.nsg+"/securityRules/a", props(100)); err != nil {
+		t.Fatal(err)
+	}
+	// first poll after the default pause, the second after the one second the fake asks for
+	want := []time.Duration{2 * time.Second, time.Second}
+	if len(f.sleeps.all) != 2 || f.sleeps.all[0] != want[0] || f.sleeps.all[1] != want[1] {
+		t.Errorf("pauses %v, want %v", f.sleeps.all, want)
+	}
+
+	f.rw.rewrite = func(r *http.Response) {
+		if r.Request.Method == http.MethodPut {
+			r.Header.Set("Retry-After", "3600")
+		}
+	}
+	f.sleeps.all = nil
+	if err := f.client.PutRule(context.Background(), f.nsg+"/securityRules/a", props(100)); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sleeps.all) != 1 || f.sleeps.all[0] != 10*time.Second {
+		t.Errorf("pauses %v, want the cap of 10s", f.sleeps.all)
+	}
+}
+
+func TestPollURLOnAnotherHostIsRefused(t *testing.T) {
+	for name, target := range map[string]string{
+		"other host":   "https://attacker.example/operations/1?api-version=2024-07-01",
+		"plain http":   "", // filled below
+		"other port":   "", // filled below
+		"unparsable":   "https://%zz",
+		"no host":      "/operations/1",
+		"other scheme": "ftp://localhost/operations/1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := start(t)
+			switch name {
+			case "plain http":
+				target = strings.Replace(f.srv.URL, "https://", "http://", 1) + "/operations/1"
+			case "other port":
+				target = "https://localhost:1/operations/1"
+			}
+			f.rw.rewrite = func(r *http.Response) {
+				if r.Request.Method == http.MethodPut {
+					r.Header.Set("Azure-AsyncOperation", target)
+				}
+			}
+			err := f.client.CreateRule(context.Background(), f.nsg+"/securityRules/a", props(100))
+			if err == nil || !strings.Contains(err.Error(), "not on the Resource Manager host") {
+				t.Fatalf("got %v", err)
+			}
+			if len(f.rw.hosts) != 1 {
+				t.Errorf("requests went to %v; only the write may be sent", f.rw.hosts)
+			}
+		})
+	}
+}
+
+func TestLocationIsPolledWhenNoOperationHeader(t *testing.T) {
+	f := start(t)
+	f.rw.rewrite = func(r *http.Response) {
+		if r.Request.Method == http.MethodPut {
+			r.Header.Set("Location", r.Header.Get("Azure-AsyncOperation"))
+			r.Header.Del("Azure-AsyncOperation")
+		}
+	}
+	if err := f.client.CreateRule(context.Background(), f.nsg+"/securityRules/a", props(100)); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.srv.Journal.Since(0)); n != 2 {
+		t.Errorf("%d requests, want the write and one poll", n)
+	}
+}
+
+func TestDroppedReplyIsSentAgain(t *testing.T) {
+	f := start(t)
+	f.srv.DropNextReply()
+	err := f.client.CreateRule(context.Background(), f.nsg+"/securityRules/a", props(100))
+	var ae *network.APIError
+	if !errors.As(err, &ae) || ae.Status != http.StatusPreconditionFailed {
+		t.Fatalf("the repeated create-only write must answer 412, got %v", err)
+	}
+	if _, ok := f.srv.Rule(f.nsg + "/securityRules/a"); !ok {
+		t.Error("the rule is missing")
+	}
+	if len(f.sleeps.all) != 1 || f.sleeps.all[0] != time.Second {
+		t.Errorf("pauses %v", f.sleeps.all)
+	}
+}
+
+func TestTransportErrorsEndAfterThreeAttempts(t *testing.T) {
+	f := start(t)
+	f.srv.Close()
+	_, err := f.client.GetNSG(context.Background(), f.nsg)
+	if err == nil || !strings.Contains(err.Error(), "cannot reach Azure Resource Manager") {
+		t.Fatalf("got %v", err)
+	}
+	if len(f.rw.hosts) != 3 {
+		t.Errorf("%d attempts, want 3", len(f.rw.hosts))
+	}
+}
+
+func TestContextEndsTheWait(t *testing.T) {
+	f := start(t)
+	f.srv.SlowOperation()
+	ctx, cancel := context.WithCancel(context.Background())
+	f.client.SetSleep(func(context.Context, time.Duration) error { cancel(); return context.Canceled })
+	if err := f.client.CreateRule(ctx, f.nsg+"/securityRules/a", props(100)); !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestPathSegmentsAreEscaped(t *testing.T) {
+	f := start(t)
+	nsg := f.srv.AddNSG("00000000-0000-0000-0000-000000000000", "İstanbul ağ", "shared")
+	if err := f.client.CreateRule(context.Background(), nsg+"/securityRules/a", props(100)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.srv.Rule(nsg + "/securityRules/a"); !ok {
+		t.Error("the rule did not reach the group")
+	}
+}
+
+func TestTokenNeverLogged(t *testing.T) {
+	f := start(t)
+	var buf bytes.Buffer
+	ctx := tflogtest.RootLogger(context.Background(), &buf)
+	rule := f.nsg + "/securityRules/a"
+	_ = f.client.CreateRule(ctx, rule, props(100))
+	_, _ = f.client.GetRule(ctx, rule)
+	_, _ = f.client.DeleteRule(ctx, rule, "")
+	f.srv.FailNext(http.MethodGet, http.StatusUnauthorized, "InvalidAuthenticationToken")
+	_, _ = f.client.GetNSG(ctx, f.nsg)
+	if !strings.Contains(buf.String(), "resource manager request") {
+		t.Fatalf("nothing was logged: %q", buf.String())
+	}
+	if strings.Contains(buf.String(), token) || strings.Contains(buf.String(), "Bearer") {
+		t.Error("the token is in the log")
+	}
+	if strings.Contains(buf.String(), "shared") {
+		t.Error("the log holds resource names instead of path templates")
+	}
+}
