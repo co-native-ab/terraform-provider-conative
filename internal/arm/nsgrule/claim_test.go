@@ -485,3 +485,45 @@ func withoutEtags(t *testing.T, f *fixture) *network.Client {
 	}
 	return c
 }
+
+// A request the deadline cuts short ends the claim and still reports the last answer
+// from Azure.
+func TestClaimCutShortReportsTheLastAnswer(t *testing.T) {
+	f := start(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	c := f.claimer(nsgrule.Inbound)
+	c.Sleep = func(context.Context, time.Duration) error { cancel(); return nil }
+	f.srv.Busy()
+	_, err := c.Claim(ctx, f.nsg, "web", rule())
+	if kindOf(t, err) != nsgrule.KindPriority || !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "AnotherOperationInProgress") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// A pause that fails ends the claim, whether it backs off after an answer or waits for a
+// transitional state.
+func TestClaimEndsWhenAPauseFails(t *testing.T) {
+	interrupted := errors.New("pause interrupted")
+	for name, setup := range map[string]func(f *fixture){
+		"back-off": func(f *fixture) { f.srv.Busy() },
+		"wait": func(f *fixture) {
+			r := seeded("web", "Inbound", 300)
+			r.State = "Updating"
+			f.srv.Seed(f.nsg, r)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := start(t)
+			setup(f)
+			c := f.claimer(nsgrule.Inbound)
+			c.Sleep = func(context.Context, time.Duration) error { return interrupted }
+			_, err := c.Claim(context.Background(), f.nsg, "web", rule())
+			if kindOf(t, err) != nsgrule.KindPriority || !errors.Is(err, interrupted) {
+				t.Fatalf("got %v", err)
+			}
+			if w := f.writes(); name == "back-off" && len(w) != 1 {
+				t.Errorf("writes after the failed pause: %v", w)
+			}
+		})
+	}
+}

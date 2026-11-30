@@ -45,7 +45,7 @@ func TestDecide(t *testing.T) {
 			{"empty group", nil, ActCreate, 100, "", 0, ""},
 			{"lowest free", []network.Rule{liveRule("a", d, "Allow", 100, "Succeeded"), liveRule("b", d, "Allow", 102, "Succeeded")}, ActCreate, 101, "", 0, ""},
 			{"other direction does not count", []network.Rule{liveRule("a", o, "Allow", 100, "Succeeded")}, ActCreate, 100, "", 0, ""},
-			{"rules outside the range do not block", []network.Rule{liveRule("a", d, "Allow", 99, "Succeeded"), liveRule("z", d, "Deny", 4095, "Succeeded"), liveRule("y", d, "Deny", 4096, "Succeeded")}, ActCreate, 100, "", 0, ""},
+			{"rules outside the range do not block", []network.Rule{liveRule("a", d, "Allow", 99, "Succeeded"), liveRule("low", d, "Deny", 99, "Succeeded"), liveRule("z", d, "Deny", 4095, "Succeeded"), liveRule("y", d, "Deny", 4096, "Succeeded")}, ActCreate, 100, "", 0, ""},
 			{
 				"deny of this direction in range", []network.Rule{liveRule("block", d, "Deny", 2000, "Succeeded")},
 				ActFail, 0, "", KindPriority, "the " + lower + ` Deny rule "block" at priority 2000`,

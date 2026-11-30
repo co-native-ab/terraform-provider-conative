@@ -77,9 +77,6 @@ func (c *Claimer) Claim(ctx context.Context, nsgID, name string, p network.RuleP
 	}
 
 	for n := range attempts {
-		if err := ctx.Err(); err != nil {
-			return 0, c.ranOut(err, last)
-		}
 		nsg, err := c.Client.GetNSG(ctx, nsgID)
 		if err != nil {
 			if stop := retry(n, err, StepReadNSG); stop != nil {
