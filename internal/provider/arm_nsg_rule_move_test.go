@@ -199,13 +199,15 @@ func TestMoverRefusals(t *testing.T) {
 	}
 }
 
-// After a move, the first Read checks the live rule: the wrong kind of rule fails with
-// the move summary and keeps the marker; the right kind fills the state and clears it.
+// After a move, the first Read checks the live rule: a missing rule or the wrong kind of
+// rule fails with the move summary and keeps the marker; the right kind fills the state
+// and clears it.
 func TestReadAfterMove(t *testing.T) {
 	ctx := context.Background()
 	for _, c := range []struct {
 		name, dir, access, target, wantErr string
 	}{
+		{"missing", "", "", "conative_arm_nsg_inbound_allow_rule", "does not exist in Azure"},
 		{"inbound allow", "Inbound", "Allow", "conative_arm_nsg_inbound_allow_rule", ""},
 		{"outbound allow", "Outbound", "Allow", "conative_arm_nsg_outbound_allow_rule", ""},
 		{"deny", "Inbound", "Deny", "conative_arm_nsg_inbound_allow_rule", "is an Inbound Deny rule, not an inbound Allow rule"},
@@ -213,7 +215,9 @@ func TestReadAfterMove(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newRuleFixture(t, nsgrule.Inbound)
-			f.seed("web", c.dir, c.access, 4095)
+			if c.dir != "" {
+				f.seed("web", c.dir, c.access, 4095)
+			}
 			id := f.nsg + "/securityRules/web"
 			env := armEnv{resourceManagerURL: f.srv.URL, httpClient: f.httpClient}
 			moved, server := moveWith(t, env, unitToken, c.target, "azapi_resource", `{"id": "`+id+`"}`)

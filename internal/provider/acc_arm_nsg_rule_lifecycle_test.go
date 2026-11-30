@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
 func directions() map[string]string {
@@ -251,6 +252,52 @@ func TestAccARMRuleNoLongerAllow(t *testing.T) {
 			{
 				PreConfig:       func() { acc.AzureNetwork.Delete(nsg + "/securityRules/web") },
 				ConfigVariables: armVariables(), Config: armProviderConfig(),
+			},
+		},
+	})
+}
+
+// A name or group that is unknown at plan time may change, so the plan replaces the rule
+// instead of updating the old one in place.
+func TestAccARMUnknownIdentityReplaces(t *testing.T) {
+	accPreCheck(t)
+	nsg := newNSG(t)
+	config := func(name string) string {
+		return armProviderConfig() + fmt.Sprintf(`
+resource "terraform_data" "name" {
+  input = %q
+}
+
+resource "conative_arm_nsg_inbound_allow_rule" "r" {
+  network_security_group_id = %q
+  name                      = terraform_data.name.output
+%s
+}
+`, name, nsg, armBody)
+	}
+	address := armRule{}.address()
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: armProviderFactories(),
+		Steps: []resource.TestStep{
+			{ConfigVariables: armVariables(), Config: config("web")},
+			{
+				ConfigVariables: armVariables(), Config: config("api"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectUnknownValue(address, tfjsonpath.New("name")),
+					plancheck.ExpectResourceAction(address, plancheck.ResourceActionReplace),
+				}},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "id", nsg+"/securityRules/api"),
+					func(*terraform.State) error {
+						if _, ok := acc.AzureNetwork.Rule(nsg + "/securityRules/web"); ok {
+							return fmt.Errorf("the old rule is still there")
+						}
+						if _, ok := acc.AzureNetwork.Rule(nsg + "/securityRules/api"); !ok {
+							return fmt.Errorf("the new rule is missing")
+						}
+						return nil
+					},
+				),
 			},
 		},
 	})

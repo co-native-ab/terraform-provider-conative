@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -121,6 +122,9 @@ func (r *armNSGRuleResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	moved, d := req.Private.GetKey(ctx, movedFromKey)
 	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	access := requireARM(r.data, &resp.Diagnostics)
 	if access == nil {
 		return
@@ -129,6 +133,12 @@ func (r *armNSGRuleResource) Read(ctx context.Context, req resource.ReadRequest,
 	defer cancel()
 	live, err := access.client.GetRule(ctx, state.ID.ValueString())
 	if errors.Is(err, network.ErrNotFound) {
+		if len(moved) > 0 {
+			resp.Diagnostics.AddError(summaryMove, fmt.Sprintf("the security rule %s does not exist in Azure, so there "+
+				"is nothing to move into %s; remove the moved block, or create the rule with this resource instead",
+				state.ID.ValueString(), r.typeName()))
+			return
+		}
 		resp.State.RemoveResource(ctx)
 		return
 	}
@@ -147,7 +157,11 @@ func (r *armNSGRuleResource) Read(ctx context.Context, req resource.ReadRequest,
 				"the state and manage it another way")
 		return
 	}
-	state = state.withLive(ctx, live)
+	state, d = state.withLive(ctx, live)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 	if len(moved) > 0 {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, movedFromKey, nil)...)
@@ -164,6 +178,13 @@ func (r *armNSGRuleResource) Update(ctx context.Context, req resource.UpdateRequ
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !strings.EqualFold(plan.NetworkSecurityGroupID.ValueString(), state.NetworkSecurityGroupID.ValueString()) ||
+		!strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) {
+		resp.Diagnostics.AddError("Cannot update the security rule", fmt.Sprintf(
+			"the plan changes the rule %s to the name %q in the group %s; an update cannot move a rule, so such a "+
+				"change must replace the resource", state.ID.ValueString(), plan.Name.ValueString(), plan.NetworkSecurityGroupID.ValueString()))
 		return
 	}
 	access := requireARM(r.data, &resp.Diagnostics)

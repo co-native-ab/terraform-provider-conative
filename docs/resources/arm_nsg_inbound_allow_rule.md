@@ -91,7 +91,8 @@ When another writer took the priority first (`SecurityRuleConflict`) or wrote a 
 (`412 Precondition Failed`), the next attempt starts at once. When Azure is busy (`429` or
 `AnotherOperationInProgress`) the next attempt waits a random time below 1, 2, 4, 8, 16 and then 30 seconds.
 The create stops after 30 attempts or when the `create` timeout is reached, and reports Azure's last answer.
-Any other answer stops it at once.
+Any other answer stops it at once. An update or a delete that finds Azure busy waits in the same way, with no limit on
+the attempts, until its `update` or `delete` timeout is reached.
 
 A failed create shows one of these summaries:
 
@@ -117,7 +118,8 @@ applied the write but the answer was lost.
 ### Changes, drift and letter case
 
 Changing `name` or `network_security_group_id` replaces the rule; a change in letter case only is not a change.
-Every other argument is updated in place at the same priority, with one write. A change made outside Terraform
+A `name` or `network_security_group_id` that is known only after apply also replaces the rule, because it may
+change. Every other argument is updated in place at the same priority, with one write. A change made outside Terraform
 shows as drift in the next plan; a rule deleted outside Terraform is planned for creation, and destroy succeeds
 when the rule or its group is already gone. If the rule becomes a Deny rule or changes direction outside
 Terraform, refresh fails with "The security rule is no longer an inbound Allow rule".
@@ -163,6 +165,9 @@ to Azure, and the rule keeps its priority. This needs Terraform 1.8 or later.
 - The first refresh after the move reads the rule. If it is not an inbound Allow rule (a Deny rule, or an outbound
   rule), the plan fails with "Cannot move the security rule", nothing is saved, and the rule stays at its old
   address.
+- If the rule does not exist in Azure, the first refresh also fails with "Cannot move the security rule",
+  and the error says that the rule does not exist. The resource is not dropped from state silently, and the
+  source stays at its old address. Remove the `moved` block, or create the rule with this resource.
 - A plan with `-refresh=false` right after the move fails with "The security rule's priority is not in
   state", because no refresh has read the rule yet. Run `terraform apply` once without `-refresh=false`; the
   apply saves the priority in state, and later plans work with `-refresh=false` again.

@@ -169,6 +169,7 @@ func TestAccARMMoveRefusals(t *testing.T) {
 		{"deny rule", "azapi_resource", nsg + "/securityRules/deny-all", armRule{NSG: nsg, Name: "deny-all"}, "is an Inbound Deny rule, not an inbound Allow rule"},
 		{"wrong direction", "azurerm_network_security_rule", nsg + "/securityRules/in", armRule{Type: "outbound", NSG: nsg, Name: "in"}, "is an Inbound Allow rule, not an outbound Allow rule"},
 		{"not a rule", "azapi_resource", nsg, armRule{NSG: nsg, Name: "in"}, "is not a security rule"},
+		{"missing rule", "azapi_resource", nsg + "/securityRules/gone", armRule{NSG: nsg, Name: "gone"}, "does not exist in Azure"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

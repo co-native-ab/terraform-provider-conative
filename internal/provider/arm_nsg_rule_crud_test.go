@@ -241,9 +241,19 @@ func TestDelete(t *testing.T) {
 			f.srv.Busy()
 		}, "", 1},
 		"throttled": {func(f *ruleFixture) { f.srv.Throttle() }, "", 1},
+		"busy for longer than a claim's attempts": {func(f *ruleFixture) {
+			f.seed("web", "Inbound", "Allow", 100)
+			for range nsgrule.DefaultMaxAttempts + 10 {
+				f.srv.Busy()
+			}
+		}, "", nsgrule.DefaultMaxAttempts + 10},
 		"refused": {func(f *ruleFixture) {
 			f.srv.FailNext(http.MethodDelete, http.StatusForbidden, "AuthorizationFailed")
 		}, "AuthorizationFailed", 0},
+		"operation lost": {func(f *ruleFixture) {
+			f.seed("web", "Inbound", "Allow", 100)
+			f.srv.LoseOperation()
+		}, "404", 0},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -409,5 +419,43 @@ func TestModifyPlanRequiresAPriorityInState(t *testing.T) {
 		if d := run(c[0], c[1]); d.HasError() {
 			t.Errorf("%s: %v", name, d)
 		}
+	}
+}
+
+// An update never moves a rule to another group or name: the plan modifiers replace the
+// resource for that, and Update refuses a plan that would do it anyway.
+func TestUpdateRefusesAnIdentityChange(t *testing.T) {
+	for name, change := range map[string]func(m *armNSGRuleModel, nsg string){
+		"group": func(m *armNSGRuleModel, nsg string) { m.NetworkSecurityGroupID = types.StringValue(nsg) },
+		"name":  func(m *armNSGRuleModel, _ string) { m.Name = types.StringValue("api") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRuleFixture(t, nsgrule.Inbound)
+			f.seed("web", "Inbound", "Allow", 250)
+			other := f.srv.AddNSG("00000000-0000-0000-0000-000000000000", "network", "other")
+			plan := f.model(250)
+			change(&plan, other)
+			mark := f.srv.Journal.Mark()
+			resp := resource.UpdateResponse{State: f.state(f.model(250))}
+			f.res.Update(context.Background(), resource.UpdateRequest{Plan: f.plan(plan), State: f.state(f.model(250))}, &resp)
+			d := onlyError(t, resp.Diagnostics)
+			if d.Summary() != "Cannot update the security rule" || !strings.Contains(d.Detail(), "replace") {
+				t.Errorf("%s: %s", d.Summary(), d.Detail())
+			}
+			if w := f.srv.Journal.WritesSince(mark); len(w) > 0 {
+				t.Errorf("writes %v", w)
+			}
+		})
+	}
+	// a change in letter case only is the same rule
+	f := newRuleFixture(t, nsgrule.Inbound)
+	f.seed("web", "Inbound", "Allow", 250)
+	plan := f.model(250)
+	plan.NetworkSecurityGroupID = types.StringValue(strings.ToLower(f.nsg))
+	plan.Name = types.StringValue("WEB")
+	resp := resource.UpdateResponse{State: f.state(f.model(250))}
+	f.res.Update(context.Background(), resource.UpdateRequest{Plan: f.plan(plan), State: f.state(f.model(250))}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
 	}
 }

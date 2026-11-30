@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -28,9 +29,9 @@ func liveRule(p network.RuleProperties) network.Rule {
 func TestPropertiesSendOnlyWhatIsSet(t *testing.T) {
 	m := emptyARMNSGRuleModel()
 	m.Protocol, m.SourcePortRange = types.StringValue("Udp"), types.StringValue("*")
-	m.DestinationPortRanges = armStringSet([]string{"53", "5353"})
-	m.SourceAddressPrefixes = armStringSet([]string{"10.1.0.0/16", "10.0.0.0/16"})
-	m.DestinationApplicationSecurityGroupIDs = armStringSet([]string{"/asg/b", "/asg/a"})
+	m.DestinationPortRanges = testSet([]string{"53", "5353"})
+	m.SourceAddressPrefixes = testSet([]string{"10.1.0.0/16", "10.0.0.0/16"})
+	m.DestinationApplicationSecurityGroupIDs = testSet([]string{"/asg/b", "/asg/a"})
 	p := m.properties()
 	if p.Protocol != "Udp" || p.SourcePortRange != "*" || p.SourcePortRanges != nil || p.DestinationPortRange != "" ||
 		len(p.DestinationPortRanges) != 2 || p.SourceAddressPrefixes[0] != "10.0.0.0/16" || p.SourceAddressPrefix != "" ||
@@ -47,9 +48,9 @@ func TestWithLiveKeepsFormAndCase(t *testing.T) {
 	prior.Protocol = types.StringValue("Tcp")
 	prior.Description = types.StringValue("web")
 	prior.SourcePortRange = types.StringValue("*")
-	prior.DestinationPortRanges = armStringSet([]string{"443"})
+	prior.DestinationPortRanges = testSet([]string{"443"})
 	prior.SourceAddressPrefix = types.StringValue("VirtualNetwork")
-	prior.DestinationAddressPrefixes = armStringSet([]string{"10.0.0.0/8", "Internet"})
+	prior.DestinationAddressPrefixes = testSet([]string{"10.0.0.0/8", "Internet"})
 	prior.SourceApplicationSecurityGroupIDs = types.SetNull(types.StringType)
 	prior.DestinationApplicationSecurityGroupIDs = types.SetNull(types.StringType)
 
@@ -60,7 +61,7 @@ func TestWithLiveKeepsFormAndCase(t *testing.T) {
 		SourceAddressPrefix:        "virtualnetwork",
 		DestinationAddressPrefixes: []string{"internet", "10.0.0.0/8"},
 	})
-	got := prior.withLive(ctx, live)
+	got := prior.withLiveT(t, ctx, live)
 	if got.Protocol.ValueString() != "Tcp" || got.Priority.ValueInt64() != 140 {
 		t.Errorf("protocol %v priority %v", got.Protocol, got.Priority)
 	}
@@ -82,14 +83,14 @@ func TestWithLiveKeepsFormAndCase(t *testing.T) {
 	live.Properties.DestinationAddressPrefixes = []string{"Internet"}
 	live.Properties.Protocol = "Udp"
 	live.Properties.DestinationPortRange = "8443"
-	got = prior.withLive(ctx, live)
+	got = prior.withLiveT(t, ctx, live)
 	if got.SourceAddressPrefix.ValueString() != "10.0.0.0/8" || got.Protocol.ValueString() != "Udp" ||
 		got.DestinationAddressPrefixes.Equal(prior.DestinationAddressPrefixes) || got.DestinationPortRanges.Equal(prior.DestinationPortRanges) {
 		t.Errorf("drift: %+v", got)
 	}
 	// A singular in the configuration and several live values become the set.
 	live.Properties.SourcePortRanges = []string{"80", "443"}
-	got = prior.withLive(ctx, live)
+	got = prior.withLiveT(t, ctx, live)
 	if !got.SourcePortRange.IsNull() || len(got.SourcePortRanges.Elements()) != 2 {
 		t.Errorf("several values: %v %v", got.SourcePortRange, got.SourcePortRanges)
 	}
@@ -102,7 +103,7 @@ func TestWithLiveAfterImportFollowsAzure(t *testing.T) {
 		SourceAddressPrefixes:                []string{"10.0.0.0/8"},
 		DestinationApplicationSecurityGroups: []network.SubResource{{ID: "/ASG/Web"}},
 	})
-	got := emptyARMNSGRuleModel().withLive(ctx, live)
+	got := emptyARMNSGRuleModel().withLiveT(t, ctx, live)
 	if got.SourcePortRange.ValueString() != "*" || !got.SourcePortRanges.IsNull() {
 		t.Errorf("source port %v %v", got.SourcePortRange, got.SourcePortRanges)
 	}
@@ -112,7 +113,7 @@ func TestWithLiveAfterImportFollowsAzure(t *testing.T) {
 	if !got.SourceAddressPrefix.IsNull() || len(got.SourceAddressPrefixes.Elements()) != 1 {
 		t.Errorf("source prefixes %v %v", got.SourceAddressPrefix, got.SourceAddressPrefixes)
 	}
-	if !got.DestinationAddressPrefix.IsNull() || !got.DestinationAddressPrefixes.IsNull() || !got.DestinationApplicationSecurityGroupIDs.Equal(armStringSet([]string{"/ASG/Web"})) {
+	if !got.DestinationAddressPrefix.IsNull() || !got.DestinationAddressPrefixes.IsNull() || !got.DestinationApplicationSecurityGroupIDs.Equal(testSet([]string{"/ASG/Web"})) {
 		t.Errorf("destination ASGs %v", got.DestinationApplicationSecurityGroupIDs)
 	}
 	if !got.Description.IsNull() || !got.Timeouts.IsNull() {
@@ -121,12 +122,12 @@ func TestWithLiveAfterImportFollowsAzure(t *testing.T) {
 
 	// ASG IDs that differ in case only keep the prior set; other IDs replace it.
 	prior := got
-	prior.DestinationApplicationSecurityGroupIDs = armStringSet([]string{"/asg/web"})
-	if g := prior.withLive(ctx, live); !g.DestinationApplicationSecurityGroupIDs.Equal(prior.DestinationApplicationSecurityGroupIDs) {
+	prior.DestinationApplicationSecurityGroupIDs = testSet([]string{"/asg/web"})
+	if g := prior.withLiveT(t, ctx, live); !g.DestinationApplicationSecurityGroupIDs.Equal(prior.DestinationApplicationSecurityGroupIDs) {
 		t.Errorf("case-only ASG difference: %v", g.DestinationApplicationSecurityGroupIDs)
 	}
-	prior.SourceApplicationSecurityGroupIDs = armStringSet([]string{"/asg/x"})
-	if g := prior.withLive(ctx, live); !g.SourceApplicationSecurityGroupIDs.IsNull() {
+	prior.SourceApplicationSecurityGroupIDs = testSet([]string{"/asg/x"})
+	if g := prior.withLiveT(t, ctx, live); !g.SourceApplicationSecurityGroupIDs.IsNull() {
 		t.Errorf("ASGs gone in Azure: %v", g.SourceApplicationSecurityGroupIDs)
 	}
 }
@@ -146,7 +147,7 @@ func TestWithLiveDescription(t *testing.T) {
 	} {
 		m := emptyARMNSGRuleModel()
 		m.Description = c.prior
-		got := m.withLive(ctx, liveRule(network.RuleProperties{Description: c.live, SourcePortRange: "*"}))
+		got := m.withLiveT(t, ctx, liveRule(network.RuleProperties{Description: c.live, SourcePortRange: "*"}))
 		if !got.Description.Equal(c.want) {
 			t.Errorf("prior %v, live %q: got %v, want %v", c.prior, c.live, got.Description, c.want)
 		}
@@ -269,9 +270,27 @@ func TestSetSize(t *testing.T) {
 			elems = append(elems, string(rune('a'+i%26))+string(rune('a'+i/26)))
 		}
 		var resp validator.SetResponse
-		c.v.ValidateSet(ctx, validator.SetRequest{ConfigValue: armStringSet(elems)}, &resp)
+		c.v.ValidateSet(ctx, validator.SetRequest{ConfigValue: testSet(elems)}, &resp)
 		if resp.Diagnostics.HasError() != c.fail {
 			t.Errorf("%+v with %d: %v", c.v, c.n, resp.Diagnostics)
 		}
 	}
+}
+
+func testSet(values []string) types.Set {
+	var d diag.Diagnostics
+	s := armStringSet(context.Background(), values, &d)
+	if d.HasError() {
+		panic(d)
+	}
+	return s
+}
+
+func (m armNSGRuleModel) withLiveT(t *testing.T, ctx context.Context, live network.Rule) armNSGRuleModel {
+	t.Helper()
+	out, d := m.withLive(ctx, live)
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	return out
 }
