@@ -58,17 +58,27 @@ type APIError struct {
 	poll bool
 }
 
+// Error leaves out the code and the message when the answer has none.
 func (e *APIError) Error() string {
-	switch {
-	case e.poll:
-		return fmt.Sprintf("Azure Resource Manager answered %d %s to a poll of the operation: %s", e.Status, e.Code, e.Message)
-	case e.Status == 0:
-		return fmt.Sprintf("the Azure Resource Manager operation failed with %s: %s", e.Code, e.Message)
-	case e.Code != "":
-		return fmt.Sprintf("Azure Resource Manager answered %d %s: %s", e.Status, e.Code, e.Message)
-	default:
-		return fmt.Sprintf("Azure Resource Manager answered %d", e.Status)
+	var b strings.Builder
+	if e.Status == 0 && !e.poll {
+		b.WriteString("the Azure Resource Manager operation failed")
+		if e.Code != "" {
+			b.WriteString(" with " + e.Code)
+		}
+	} else {
+		fmt.Fprintf(&b, "Azure Resource Manager answered %d", e.Status)
+		if e.Code != "" {
+			b.WriteString(" " + e.Code)
+		}
+		if e.poll {
+			b.WriteString(" to a poll of the operation")
+		}
 	}
+	if e.Message != "" {
+		b.WriteString(": " + e.Message)
+	}
+	return b.String()
 }
 
 // Is makes a 404 answer match ErrNotFound, unless it answered a poll of an operation:
