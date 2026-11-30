@@ -43,9 +43,11 @@ const (
 
 // Classify decides what a claim does after a failed request, from the answer's status
 // and error code only, never its message. For Fail it also returns the kind of failure.
-// A request ended by the claim's context (ctx) ends the claim as KindPriority. A request
-// that only its own timeout cut short also matches context.DeadlineExceeded, but while
-// ctx is live it is a failed request like any other.
+// A request ended by the claim's context (ctx) returns KindPriority: the claim ends as it
+// does when the time runs out (see Claimer.Claim for a cancellation). A request that only
+// its own timeout cut short also matches context.DeadlineExceeded, but while ctx is live
+// it is a failed request like any other. A failed create is KindRejected only when Azure
+// answered; a create that got no answer is KindOther.
 func Classify(ctx context.Context, err error, step Step) (Class, Kind) {
 	if ctx.Err() != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 		return Fail, KindPriority
@@ -67,6 +69,9 @@ func Classify(ctx context.Context, err error, step Step) (Class, Kind) {
 	case StepReadNSG:
 		return Fail, KindReadNSG
 	case StepCreate:
+		if ae == nil {
+			return Fail, KindOther
+		}
 		return Fail, KindRejected
 	default:
 		return Fail, KindOther

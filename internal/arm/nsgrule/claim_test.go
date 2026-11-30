@@ -293,11 +293,10 @@ func TestClaimGivesUpAfterMaxAttempts(t *testing.T) {
 
 func TestClaimReportsTheLastAzureErrorAtTheDeadline(t *testing.T) {
 	f := start(t)
-	ctx, cancel := context.WithCancel(context.Background())
 	c := f.claimer(nsgrule.Inbound)
-	c.Sleep = func(context.Context, time.Duration) error { cancel(); return context.DeadlineExceeded }
+	c.Sleep = func(context.Context, time.Duration) error { return context.DeadlineExceeded }
 	f.srv.Busy()
-	_, err := c.Claim(ctx, f.nsg, "web", rule())
+	_, err := c.Claim(context.Background(), f.nsg, "web", rule())
 	if kindOf(t, err) != nsgrule.KindPriority || !strings.Contains(err.Error(), "AnotherOperationInProgress") {
 		t.Fatalf("got %v", err)
 	}
@@ -309,18 +308,77 @@ func TestClaimReportsTheLastAzureErrorAtTheDeadline(t *testing.T) {
 
 func TestClaimCutShortByTheDeadlineIsAPriorityFailure(t *testing.T) {
 	f := start(t)
+	expired, cancel := context.WithTimeout(context.Background(), 0)
+	defer cancel()
+	_, err := f.claimer(nsgrule.Inbound).Claim(expired, f.nsg, "web", rule())
+	if kindOf(t, err) != nsgrule.KindPriority || !strings.Contains(err.Error(), "ran out") {
+		t.Fatalf("got %v", err)
+	}
+	f2 := start(t)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel2()
+	f2.srv.BeforePut(func() { <-ctx2.Done() })
+	_, err = f2.claimer(nsgrule.Inbound).Claim(ctx2, f2.nsg, "web", rule())
+	if kindOf(t, err) != nsgrule.KindPriority || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "ran out") {
+		t.Fatalf("cut write: %v", err)
+	}
+}
+
+// A cancelled claim (Terraform was interrupted) is no failure to claim a priority: it
+// does not say that the time ran out, and it is reported as a failed create.
+func TestClaimCancelledIsNotAPriorityFailure(t *testing.T) {
+	f := start(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err := f.claimer(nsgrule.Inbound).Claim(ctx, f.nsg, "web", rule())
-	if kindOf(t, err) != nsgrule.KindPriority {
-		t.Fatalf("got %v", err)
+	if kindOf(t, err) != nsgrule.KindOther || !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "ran out") {
+		t.Fatalf("cancelled before the read: %v", err)
 	}
 	f2 := start(t)
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	f2.srv.BeforePut(cancel2)
 	_, err = f2.claimer(nsgrule.Inbound).Claim(ctx2, f2.nsg, "web", rule())
-	if kindOf(t, err) != nsgrule.KindPriority || !errors.Is(err, context.Canceled) {
-		t.Fatalf("cut write: %v", err)
+	if kindOf(t, err) != nsgrule.KindOther || !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "ran out") {
+		t.Fatalf("cancelled during the write: %v", err)
+	}
+	f3 := start(t)
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	c := f3.claimer(nsgrule.Inbound)
+	c.Sleep = func(ctx context.Context, _ time.Duration) error { cancel3(); return ctx.Err() }
+	f3.srv.Busy()
+	_, err = c.Claim(ctx3, f3.nsg, "web", rule())
+	if kindOf(t, err) != nsgrule.KindOther || !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "ran out") ||
+		!strings.Contains(err.Error(), "AnotherOperationInProgress") {
+		t.Fatalf("cancelled during a back-off: %v", err)
+	}
+}
+
+// failingPuts fails every PUT before it reaches the fake, as a broken connection does.
+type failingPuts struct{ base http.RoundTripper }
+
+func (f failingPuts) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPut {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return f.base.RoundTrip(r)
+}
+
+// A create write that got no answer from Azure was not rejected by Azure: it is a failed
+// create, not a rejection.
+func TestClaimTransportFailureOnCreateIsNotARejection(t *testing.T) {
+	f := start(t)
+	hc := f.certs.HTTPClient()
+	hc.Transport = failingPuts{base: hc.Transport}
+	client, err := network.New(f.srv.URL, token, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetSleep(func(ctx context.Context, _ time.Duration) error { return ctx.Err() })
+	c := f.claimer(nsgrule.Inbound)
+	c.Client = client
+	_, err = c.Claim(context.Background(), f.nsg, "web", rule())
+	if kindOf(t, err) != nsgrule.KindOther || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("got %v", err)
 	}
 }
 
@@ -502,6 +560,34 @@ func TestRetryBusyRunsUntilTheDeadline(t *testing.T) {
 	}
 }
 
+// When the deadline ends a request after a busy answer, the error still carries that
+// answer, so the user sees what the wait was for.
+func TestRetryBusyKeepsTheBusyAnswerWhenTheDeadlineEndsARequest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	sleep := func(context.Context, time.Duration) error { return nil }
+	jitter := func(max time.Duration) time.Duration { return max }
+	calls := 0
+	err := nsgrule.RetryBusy(ctx, sleep, jitter, func() error {
+		calls++
+		if calls == 1 {
+			return &network.APIError{Status: http.StatusConflict, Code: "AnotherOperationInProgress"}
+		}
+		<-ctx.Done()
+		return fmt.Errorf("cannot reach Azure Resource Manager: %w", ctx.Err())
+	})
+	var ae *network.APIError
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &ae) || ae.Code != "AnotherOperationInProgress" ||
+		!strings.Contains(err.Error(), "AnotherOperationInProgress") {
+		t.Fatalf("got %v", err)
+	}
+	// without a busy answer before it, the error is the request's own
+	plain := errors.New("plain")
+	if err := nsgrule.RetryBusy(ctx, sleep, jitter, func() error { return plain }); !errors.Is(err, plain) || err.Error() != "plain" {
+		t.Errorf("got %v", err)
+	}
+}
+
 // stripEtags removes the etags from group reads.
 type stripEtags struct{ base http.RoundTripper }
 
@@ -533,12 +619,13 @@ func withoutEtags(t *testing.T, f *fixture) *network.Client {
 // from Azure.
 func TestClaimCutShortReportsTheLastAnswer(t *testing.T) {
 	f := start(t)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
 	c := f.claimer(nsgrule.Inbound)
-	c.Sleep = func(context.Context, time.Duration) error { cancel(); return nil }
+	c.Sleep = func(context.Context, time.Duration) error { <-ctx.Done(); return nil }
 	f.srv.Busy()
 	_, err := c.Claim(ctx, f.nsg, "web", rule())
-	if kindOf(t, err) != nsgrule.KindPriority || !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "AnotherOperationInProgress") {
+	if kindOf(t, err) != nsgrule.KindPriority || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "AnotherOperationInProgress") {
 		t.Fatalf("got %v", err)
 	}
 }

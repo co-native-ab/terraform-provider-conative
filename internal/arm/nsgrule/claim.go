@@ -2,6 +2,7 @@ package nsgrule
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -60,7 +61,7 @@ func (c *Claimer) Claim(ctx context.Context, nsgID, name string, p network.RuleP
 	retry := func(n int, err error, step Step) error {
 		class, kind := Classify(ctx, err, step)
 		if kind == KindPriority {
-			return c.ranOut(err, last)
+			return c.ranOut(ctx, err, last)
 		}
 		last = err
 		switch class {
@@ -68,7 +69,7 @@ func (c *Claimer) Claim(ctx context.Context, nsgID, name string, p network.RuleP
 			return nil
 		case Backoff:
 			if serr := pause(ctx, c.Sleep, c.Jitter, n); serr != nil {
-				return c.ranOut(serr, last)
+				return c.ranOut(ctx, serr, last)
 			}
 			return nil
 		default:
@@ -93,7 +94,7 @@ func (c *Claimer) Claim(ctx context.Context, nsgID, name string, p network.RuleP
 		case ActWait:
 			last = fmt.Errorf("the rule %q is in the %s state", name, act.State)
 			if serr := pause(ctx, c.Sleep, c.Jitter, n); serr != nil {
-				return 0, c.ranOut(serr, last)
+				return 0, c.ranOut(ctx, serr, last)
 			}
 		case ActDeleteFailed:
 			if _, err := c.Client.DeleteRule(ctx, ruleID, act.Etag); err != nil {
@@ -116,24 +117,47 @@ func (c *Claimer) Claim(ctx context.Context, nsgID, name string, p network.RuleP
 }
 
 // ranOut is the error of a claim that the deadline or a cancellation ended. It names
-// the cause and wraps the last answer from Azure, if there was one.
-func (c *Claimer) ranOut(cause, last error) error {
-	if last == nil {
-		return &ClaimError{Kind: KindPriority, Err: fmt.Errorf("the time to claim a priority ran out: %w", cause)}
+// the cause and wraps the last answer from Azure, if there was one. A cancellation is
+// KindOther: the time did not run out.
+func (c *Claimer) ranOut(ctx context.Context, cause, last error) error {
+	kind, what := KindPriority, "the time to claim a priority ran out"
+	if cancelled(ctx, cause) {
+		kind, what = KindOther, "the claim was cancelled"
 	}
-	return &ClaimError{Kind: KindPriority, Err: fmt.Errorf("the time to claim a priority ran out (%w); the last answer was: %w", cause, last)}
+	if last == nil {
+		return &ClaimError{Kind: kind, Err: fmt.Errorf("%s: %w", what, cause)}
+	}
+	return &ClaimError{Kind: kind, Err: fmt.Errorf("%s (%w); the last answer was: %w", what, cause, last)}
+}
+
+// cancelled reports whether a claim ended because ctx was cancelled rather than because
+// its deadline passed. While ctx is live, the cause decides.
+func cancelled(ctx context.Context, cause error) bool {
+	if err := ctx.Err(); err != nil {
+		return errors.Is(err, context.Canceled)
+	}
+	return errors.Is(cause, context.Canceled)
 }
 
 // RetryBusy runs op until it succeeds, fails with an error other than "busy" (429 or
 // another operation in progress), or ctx is done: a busy group is waited out until the
 // operation's timeout, however many runs that takes. It waits a jittered, growing pause
-// between runs, as a claim does.
+// between runs, as a claim does. When ctx ends the wait, during a pause or a run, the
+// error wraps the last busy answer.
 func RetryBusy(ctx context.Context, sleep func(context.Context, time.Duration) error, jitter func(time.Duration) time.Duration, op func() error) error {
+	var busy error
 	for n := 0; ; n++ {
 		err := op()
-		if err == nil || !IsBusy(err) {
+		if err == nil {
+			return nil
+		}
+		if !IsBusy(err) {
+			if busy != nil && ctx.Err() != nil {
+				return fmt.Errorf("%w; the last answer was: %w", err, busy)
+			}
 			return err
 		}
+		busy = err
 		if serr := pause(ctx, sleep, jitter, n); serr != nil {
 			return fmt.Errorf("%w; the last answer was: %w", serr, err)
 		}
