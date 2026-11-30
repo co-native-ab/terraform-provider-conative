@@ -60,6 +60,16 @@ linters:
           deny:
             - pkg: golang.org/x/crypto/acme/autocert
               desc: autocert manages certificates by itself and is not used
+        arm-pure-core:
+          list-mode: lax
+          files:
+            - "**/internal/arm/nsgrule/*.go"
+            - "!**/internal/arm/nsgrule/*_test.go"
+          deny:
+            - pkg: net
+              desc: the decisions are pure; requests to Azure go through internal/arm/network
+            - pkg: os
+              desc: the decisions are pure; file-system and environment access are not allowed
         no-sign-in-libraries:
           list-mode: lax
           files:

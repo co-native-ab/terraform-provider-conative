@@ -3,7 +3,6 @@ package nsgrule
 import (
 	"context"
 	"errors"
-	"net/http"
 
 	"github.com/co-native-ab/terraform-provider-conative/internal/arm/network"
 )
@@ -35,12 +34,20 @@ const (
 const (
 	codeConflict = "SecurityRuleConflict"
 	codeBusy     = "AnotherOperationInProgress"
+
+	// The HTTP statuses Classify reads, spelled out so that the package needs no
+	// networking import.
+	statusPreconditionFailed = 412
+	statusTooManyRequests    = 429
 )
 
 // Classify decides what a claim does after a failed request, from the answer's status
 // and error code only, never its message. For Fail it also returns the kind of failure.
-func Classify(err error, step Step) (Class, Kind) {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+// A request ended by the claim's context (ctx) ends the claim as KindPriority. A request
+// that only its own timeout cut short also matches context.DeadlineExceeded, but while
+// ctx is live it is a failed request like any other.
+func Classify(ctx context.Context, err error, step Step) (Class, Kind) {
+	if ctx.Err() != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 		return Fail, KindPriority
 	}
 	var ae *network.APIError
@@ -48,9 +55,9 @@ func Classify(err error, step Step) (Class, Kind) {
 		switch {
 		case ae.Code == codeConflict:
 			return RetryNow, 0
-		case ae.Status == http.StatusPreconditionFailed && step == StepCreate:
+		case ae.Status == statusPreconditionFailed && step == StepCreate:
 			return RetryNow, 0
-		case ae.Status == http.StatusPreconditionFailed && step == StepDelete:
+		case ae.Status == statusPreconditionFailed && step == StepDelete:
 			return Backoff, 0
 		case IsBusy(err):
 			return Backoff, 0
@@ -70,5 +77,5 @@ func Classify(err error, step Step) (Class, Kind) {
 // progress on the group.
 func IsBusy(err error) bool {
 	var ae *network.APIError
-	return errors.As(err, &ae) && (ae.Status == http.StatusTooManyRequests || ae.Code == codeBusy)
+	return errors.As(err, &ae) && (ae.Status == statusTooManyRequests || ae.Code == codeBusy)
 }

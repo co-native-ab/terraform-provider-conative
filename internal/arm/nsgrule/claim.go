@@ -58,7 +58,7 @@ func (c *Claimer) Claim(ctx context.Context, nsgID, name string, p network.RuleP
 	// retry reports, for a failed request, whether the loop goes on, after the pause the
 	// class asks for; it returns the error that ends the claim otherwise.
 	retry := func(n int, err error, step Step) error {
-		class, kind := Classify(err, step)
+		class, kind := Classify(ctx, err, step)
 		if kind == KindPriority {
 			return c.ranOut(err, last)
 		}
@@ -125,17 +125,17 @@ func (c *Claimer) ranOut(cause, last error) error {
 }
 
 // RetryBusy runs op until it succeeds, fails with an error other than "busy" (429 or
-// another operation in progress), DefaultMaxAttempts runs are used, or ctx is done.
-// It waits a jittered, growing pause between runs, as a claim does.
+// another operation in progress), or ctx is done: a busy group is waited out until the
+// operation's timeout, however many runs that takes. It waits a jittered, growing pause
+// between runs, as a claim does.
 func RetryBusy(ctx context.Context, sleep func(context.Context, time.Duration) error, jitter func(time.Duration) time.Duration, op func() error) error {
-	var err error
-	for n := range DefaultMaxAttempts {
-		if err = op(); err == nil || !IsBusy(err) {
+	for n := 0; ; n++ {
+		err := op()
+		if err == nil || !IsBusy(err) {
 			return err
 		}
 		if serr := pause(ctx, sleep, jitter, n); serr != nil {
 			return fmt.Errorf("%w; the last answer was: %w", serr, err)
 		}
 	}
-	return fmt.Errorf("the network security group was still busy after %d attempts: %w", DefaultMaxAttempts, err)
 }

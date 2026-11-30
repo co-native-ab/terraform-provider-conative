@@ -459,6 +459,49 @@ func TestRetryBusy(t *testing.T) {
 	}
 }
 
+// An update or delete waits out a busy group until its timeout, however many attempts
+// that takes; it does not stop after the attempts a claim is bounded by.
+func TestRetryBusyRunsUntilTheDeadline(t *testing.T) {
+	const busy = nsgrule.DefaultMaxAttempts + 10
+	f := start(t)
+	for range busy {
+		f.srv.Busy()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	var pauses int
+	sleep := func(ctx context.Context, _ time.Duration) error { pauses++; return ctx.Err() }
+	jitter := func(max time.Duration) time.Duration { return max }
+	id := f.nsg + "/securityRules/web"
+	p := rule()
+	p.Direction, p.Access, p.Priority = "Inbound", "Allow", 100
+	put := func() error { return f.client.PutRule(ctx, id, p) }
+	err := nsgrule.RetryBusy(ctx, sleep, jitter, put)
+	if err != nil || pauses != busy {
+		t.Fatalf("err %v after %d pauses", err, pauses)
+	}
+	if _, ok := f.srv.Rule(id); !ok {
+		t.Error("the rule was not written")
+	}
+
+	// the deadline still ends it
+	for range busy {
+		f.srv.Busy()
+	}
+	pauses = 0
+	short := func(_ context.Context, _ time.Duration) error {
+		pauses++
+		if pauses == busy/2 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	err = nsgrule.RetryBusy(ctx, short, jitter, put)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "AnotherOperationInProgress") || pauses != busy/2 {
+		t.Errorf("err %v after %d pauses", err, pauses)
+	}
+}
+
 // stripEtags removes the etags from group reads.
 type stripEtags struct{ base http.RoundTripper }
 

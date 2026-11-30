@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/co-native-ab/terraform-provider-conative/internal/arm/network"
 )
@@ -36,9 +39,6 @@ func TestClassify(t *testing.T) {
 		{"busy create", apiErr(409, "AnotherOperationInProgress"), StepCreate, Backoff, 0},
 		{"busy delete", apiErr(409, "AnotherOperationInProgress"), StepDelete, Backoff, 0},
 		{"busy in a failed operation", apiErr(0, "AnotherOperationInProgress"), StepCreate, Backoff, 0},
-		{"deadline on read", fmt.Errorf("cannot reach: %w", context.DeadlineExceeded), StepReadNSG, Fail, KindPriority},
-		{"deadline on create", context.DeadlineExceeded, StepCreate, Fail, KindPriority},
-		{"cancelled on delete", context.Canceled, StepDelete, Fail, KindPriority},
 		{"forbidden read", apiErr(403, "AuthorizationFailed"), StepReadNSG, Fail, KindReadNSG},
 		{"missing group", apiErr(404, "ResourceNotFound"), StepReadNSG, Fail, KindReadNSG},
 		{"rejected body", apiErr(400, "InvalidRequestFormat"), StepCreate, Fail, KindRejected},
@@ -50,12 +50,66 @@ func TestClassify(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			class, kind := Classify(c.err, c.step)
+			class, kind := Classify(context.Background(), c.err, c.step)
 			if class != c.class {
 				t.Fatalf("class = %v, want %v", class, c.class)
 			}
 			if class == Fail && kind != c.kind {
 				t.Errorf("kind = %v, want %v", kind, c.kind)
+			}
+		})
+	}
+}
+
+// requestTimeout returns the error of a request that the HTTP client's own timeout cut
+// short, while the caller's context is still live.
+func requestTimeout(t *testing.T) error {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	defer srv.Close()
+	hc := &http.Client{Timeout: 20 * time.Millisecond}
+	resp, err := hc.Get(srv.URL)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("the request did not time out")
+	}
+	return err
+}
+
+// Only the end of the claim's own context is the claim's deadline. A request that the
+// HTTP client's timeout cut short also matches context.DeadlineExceeded, but is a
+// failed request like any other.
+func TestClassifyDeadlineOnlyWhenTheContextIsDone(t *testing.T) {
+	timeout := requestTimeout(t)
+	if !errors.Is(timeout, context.DeadlineExceeded) {
+		t.Fatalf("the client timeout %v does not match context.DeadlineExceeded; the test proves nothing", timeout)
+	}
+	expired, cancel := context.WithTimeout(context.Background(), 0)
+	defer cancel()
+	cancelled, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	live := context.Background()
+	cases := []struct {
+		name  string
+		ctx   context.Context
+		err   error
+		step  Step
+		class Class
+		kind  Kind
+	}{
+		{"deadline on read", expired, fmt.Errorf("cannot reach: %w", context.DeadlineExceeded), StepReadNSG, Fail, KindPriority},
+		{"deadline on create", expired, context.DeadlineExceeded, StepCreate, Fail, KindPriority},
+		{"cancelled on delete", cancelled, context.Canceled, StepDelete, Fail, KindPriority},
+		{"request timeout on read", live, timeout, StepReadNSG, Fail, KindReadNSG},
+		{"request timeout on create", live, fmt.Errorf("cannot reach: %w", timeout), StepCreate, Fail, KindRejected},
+		{"request timeout on delete", live, timeout, StepDelete, Fail, KindOther},
+		{"an Azure answer after the deadline", expired, apiErr(400, "InvalidRequestFormat"), StepCreate, Fail, KindRejected},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			class, kind := Classify(c.ctx, c.err, c.step)
+			if class != c.class || kind != c.kind {
+				t.Errorf("got %v %v, want %v %v", class, kind, c.class, c.kind)
 			}
 		})
 	}
