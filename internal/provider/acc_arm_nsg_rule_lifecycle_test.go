@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -257,47 +258,111 @@ func TestAccARMRuleNoLongerAllow(t *testing.T) {
 	})
 }
 
-// A name or group that is unknown at plan time may change, so the plan replaces the rule
-// instead of updating the old one in place.
-func TestAccARMUnknownIdentityReplaces(t *testing.T) {
-	accPreCheck(t)
-	nsg := newNSG(t)
-	config := func(name string) string {
-		return armProviderConfig() + fmt.Sprintf(`
+// unknownNameConfig is a rule whose name is the output of a terraform_data resource, so
+// the name is unknown at plan time whenever that resource is replaced.
+func unknownNameConfig(nsg, name, trigger string) string {
+	return armProviderConfig() + fmt.Sprintf(`
 resource "terraform_data" "name" {
-  input = %q
+  input            = %q
+  triggers_replace = %q
 }
 
 resource "conative_arm_nsg_inbound_allow_rule" "r" {
   network_security_group_id = %q
   name                      = terraform_data.name.output
 %s
+  lifecycle {
+    create_before_destroy = true
+  }
 }
-`, name, nsg, armBody)
-	}
+`, name, trigger, nsg, armBody)
+}
+
+// A name that is unknown at plan time and turns out the same updates the rule in place:
+// the rule stays in Azure at its priority, even with create_before_destroy.
+func TestAccARMUnknownIdentityUpdatesInPlace(t *testing.T) {
+	accPreCheck(t)
+	nsg := newNSG(t)
+	acc.AzureNetwork.Seed(nsg, seedRule("first", "Inbound", 100))
 	address := armRule{}.address()
+	ruleID := nsg + "/securityRules/web"
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: armProviderFactories(),
 		Steps: []resource.TestStep{
-			{ConfigVariables: armVariables(), Config: config("web")},
 			{
-				ConfigVariables: armVariables(), Config: config("api"),
+				ConfigVariables: armVariables(), Config: unknownNameConfig(nsg, "web", "1"),
+				Check: resource.TestCheckResourceAttr(address, "priority", "101"),
+			},
+			{
+				ConfigVariables: armVariables(), Config: unknownNameConfig(nsg, "web", "2"),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectUnknownValue(address, tfjsonpath.New("name")),
-					plancheck.ExpectResourceAction(address, plancheck.ResourceActionReplace),
+					plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeTestCheckFunc(
-					resource.TestCheckResourceAttr(address, "id", nsg+"/securityRules/api"),
+					resource.TestCheckResourceAttr(address, "id", ruleID),
+					resource.TestCheckResourceAttr(address, "priority", "101"),
 					func(*terraform.State) error {
-						if _, ok := acc.AzureNetwork.Rule(nsg + "/securityRules/web"); ok {
-							return fmt.Errorf("the old rule is still there")
+						r, ok := acc.AzureNetwork.Rule(ruleID)
+						if !ok {
+							return fmt.Errorf("the rule is gone from Azure")
 						}
-						if _, ok := acc.AzureNetwork.Rule(nsg + "/securityRules/api"); !ok {
-							return fmt.Errorf("the new rule is missing")
+						if r.Priority != 101 {
+							return fmt.Errorf("priority %d, want 101", r.Priority)
 						}
 						return nil
 					},
 				),
+			},
+		},
+	})
+}
+
+// A name that is unknown at plan time and turns out different cannot be applied as an
+// update: Terraform plans the rule again during the apply, sees a replacement where the
+// plan had an update, and stops before any write. The next plan, which knows the name,
+// replaces the rule.
+func TestAccARMUnknownIdentityChangeIsRefusedUntilTheNextPlan(t *testing.T) {
+	accPreCheck(t)
+	nsg := newNSG(t)
+	address := armRule{}.address()
+	var mark int
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: armProviderFactories(),
+		Steps: []resource.TestStep{
+			{ConfigVariables: armVariables(), Config: unknownNameConfig(nsg, "web", "1")},
+			{
+				PreConfig:       func() { mark = armMark() },
+				ConfigVariables: armVariables(), Config: unknownNameConfig(nsg, "api", "1"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectUnknownValue(address, tfjsonpath.New("name")),
+					plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate),
+				}},
+				ExpectError: errorText("changed the planned action from Update to DeleteThenCreate"),
+			},
+			{
+				PreConfig: func() {
+					if w := acc.AzureNetwork.Journal.WritesSince(mark); len(w) > 0 {
+						t.Errorf("the refused apply wrote %v", w)
+					}
+					if _, ok := acc.AzureNetwork.Rule(nsg + "/securityRules/web"); !ok {
+						t.Error("the refused apply removed the rule")
+					}
+				},
+				ConfigVariables: armVariables(), Config: unknownNameConfig(nsg, "api", "1"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectKnownValue(address, tfjsonpath.New("name"), knownvalue.StringExact("api")),
+					plancheck.ExpectResourceAction(address, plancheck.ResourceActionReplace),
+				}},
+				Check: func(*terraform.State) error {
+					if _, ok := acc.AzureNetwork.Rule(nsg + "/securityRules/web"); ok {
+						return fmt.Errorf("the old rule is still there")
+					}
+					if _, ok := acc.AzureNetwork.Rule(nsg + "/securityRules/api"); !ok {
+						return fmt.Errorf("the new rule is missing")
+					}
+					return nil
+				},
 			},
 		},
 	})

@@ -43,10 +43,10 @@ A failed create shows one of these summaries:
 | Summary | Meaning |
 |---|---|
 | Cannot claim a priority for the security rule | No outbound priority is free, an outbound Deny rule is in the range, or the attempts or the time ran out. |
-| Azure rejected the security rule | Azure refused the rule, for example an invalid address prefix. |
+| Azure rejected the security rule | Azure answered the write or its operation with an error, for example for an invalid address prefix. |
 | A security rule with this name already exists | A rule of the same name exists and is not an identical outbound Allow rule. |
 | Cannot read the network security group | The group could not be read, for example for lack of permission. |
-| Cannot create the security rule | Anything else. |
+| Cannot create the security rule | Azure did not answer (no connection, a request timeout, a broken connection), Terraform was interrupted, or anything else. |
 
 The `If-None-Match: *` condition on a security rule is not documented by Microsoft. It was measured on API
 version `2024-07-01`, which the provider always uses.
@@ -62,8 +62,11 @@ applied the write but the answer was lost.
 ### Changes, drift and letter case
 
 Changing `name` or `network_security_group_id` replaces the rule; a change in letter case only is not a change.
-A `name` or `network_security_group_id` that is known only after apply also replaces the rule, because it may
-change. Every other argument is updated in place at the same priority, with one write. A change made outside Terraform
+A `name` or `network_security_group_id` that is known only after apply is planned as an update in place. If it
+turns out to have the same value, the apply updates the rule in place. If it turns out different, Terraform
+plans the rule again during the apply, finds a replacement where the plan had an update, and stops with
+"Provider produced inconsistent final plan" before anything is written to Azure. Run `terraform apply` again:
+the new plan knows the value and replaces the rule. Every other argument is updated in place at the same priority, with one write. A change made outside Terraform
 shows as drift in the next plan; a rule deleted outside Terraform is planned for creation, and destroy succeeds
 when the rule or its group is already gone. If the rule becomes a Deny rule or changes direction outside
 Terraform, refresh fails with "The security rule is no longer an outbound Allow rule".
@@ -72,6 +75,15 @@ Azure may report address prefixes and application security group IDs in a differ
 were written. The provider keeps the configured spelling when the values are equal without regard to case.
 Right after an import there is no configured spelling yet, so a case-only difference plans one in-place update
 that writes the configured values; the plan after it is empty.
+
+### Do not use `create_before_destroy`
+
+These resources adopt an identical outbound Allow rule of the same name. A replacement that keeps the same name and
+group under `create_before_destroy`, for example `terraform apply -replace` or `replace_triggered_by` together
+with `create_before_destroy`, therefore ends with the rule deleted: the new instance adopts the existing rule,
+and the destroy of the old instance then deletes it. Terraform still has the rule in state until the next
+refresh finds it missing. Do not set `create_before_destroy` on these resources. To recreate a rule, change its
+name.
 
 ### Permissions
 

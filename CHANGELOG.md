@@ -19,6 +19,16 @@ bumps the minor version.
   `https://management.azure.com/.default`, required only when an `arm` resource is used.
 - `moved` blocks from `azapi_resource` and `azurerm_network_security_rule` into both resources (Terraform 1.8 or
   later): the rule keeps its priority and nothing is written to Azure.
+- A `name` or `network_security_group_id` that is known only after apply is planned as an update in place. When
+  it turns out to differ, the apply stops before any write and the next plan replaces the rule. A replacement
+  would delete the rule under `create_before_destroy` when the value turns out the same; the documentation
+  says not to use `create_before_destroy` with these resources.
+- A `moved` block for a rule that does not exist in Azure is refused with "Cannot move the security rule"
+  instead of dropping the resource from state.
+- Update and destroy wait out a busy group (`429` or `AnotherOperationInProgress`) until their timeout, and the
+  error at the timeout names Azure's last busy answer.
+- A create that got no answer from Azure, or that Terraform interrupted, reports "Cannot create the security
+  rule" rather than "Azure rejected the security rule" or that the time ran out.
 
 ## 0.2.3 (2026-11-21)
 

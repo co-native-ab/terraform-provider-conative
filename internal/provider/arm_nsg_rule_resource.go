@@ -183,8 +183,10 @@ func (r *armNSGRuleResource) Update(ctx context.Context, req resource.UpdateRequ
 	if !strings.EqualFold(plan.NetworkSecurityGroupID.ValueString(), state.NetworkSecurityGroupID.ValueString()) ||
 		!strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) {
 		resp.Diagnostics.AddError("Cannot update the security rule", fmt.Sprintf(
-			"the plan changes the rule %s to the name %q in the group %s; an update cannot move a rule, so such a "+
-				"change must replace the resource", state.ID.ValueString(), plan.Name.ValueString(), plan.NetworkSecurityGroupID.ValueString()))
+			"the apply changes the rule %s to the name %q in the group %s, but an update cannot move a rule to "+
+				"another name or group. Nothing was changed in Azure. Plan again: a plan that knows the name and "+
+				"the group replaces the rule.",
+			state.ID.ValueString(), plan.Name.ValueString(), plan.NetworkSecurityGroupID.ValueString()))
 		return
 	}
 	access := requireARM(r.data, &resp.Diagnostics)

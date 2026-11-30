@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -351,6 +352,37 @@ func TestCreateErrorSummaries(t *testing.T) {
 			}
 		})
 	}
+	// no answer from Azure, or a cancellation, is a failed create, not a rejection
+	t.Run("no answer", func(t *testing.T) {
+		f := newRuleFixture(t, nsgrule.Inbound)
+		hc := *f.httpClient
+		hc.Transport = failingPuts{base: f.httpClient.Transport}
+		c, err := network.New(f.srv.URL, unitToken, &hc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.SetSleep(func(ctx context.Context, _ time.Duration) error { return ctx.Err() })
+		f.res.data.(*providerData).arm.client = c
+		plan := f.model(0)
+		plan.ID, plan.Priority = types.StringUnknown(), types.Int64Unknown()
+		d := onlyError(t, f.create(plan).Diagnostics)
+		if d.Summary() != "Cannot create the security rule" || !strings.Contains(d.Detail(), "unexpected EOF") {
+			t.Errorf("%q: %q", d.Summary(), d.Detail())
+		}
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		f := newRuleFixture(t, nsgrule.Inbound)
+		ctx, cancel := context.WithCancel(context.Background())
+		f.srv.BeforePut(cancel)
+		plan := f.model(0)
+		plan.ID, plan.Priority = types.StringUnknown(), types.Int64Unknown()
+		resp := resource.CreateResponse{State: tfsdk.State{Schema: f.schema, Raw: f.empty()}}
+		f.res.Create(ctx, resource.CreateRequest{Plan: f.plan(plan)}, &resp)
+		d := onlyError(t, resp.Diagnostics)
+		if d.Summary() != "Cannot create the security rule" || !strings.Contains(d.Detail(), "cancel") || strings.Contains(d.Detail(), "ran out") {
+			t.Errorf("%q: %q", d.Summary(), d.Detail())
+		}
+	})
 	if createErrorSummary(context.DeadlineExceeded) != "Cannot create the security rule" {
 		t.Error("an error that is not a claim error must use the default summary")
 	}
@@ -439,8 +471,14 @@ func TestUpdateRefusesAnIdentityChange(t *testing.T) {
 			resp := resource.UpdateResponse{State: f.state(f.model(250))}
 			f.res.Update(context.Background(), resource.UpdateRequest{Plan: f.plan(plan), State: f.state(f.model(250))}, &resp)
 			d := onlyError(t, resp.Diagnostics)
-			if d.Summary() != "Cannot update the security rule" || !strings.Contains(d.Detail(), "replace") {
+			if d.Summary() != "Cannot update the security rule" ||
+				!strings.Contains(d.Detail(), "an update cannot move a rule") ||
+				!strings.Contains(d.Detail(), "Nothing was changed in Azure") ||
+				!strings.Contains(d.Detail(), "Plan again") {
 				t.Errorf("%s: %s", d.Summary(), d.Detail())
+			}
+			if !resp.State.Raw.Equal(f.state(f.model(250)).Raw) {
+				t.Error("the refused update changed the state")
 			}
 			if w := f.srv.Journal.WritesSince(mark); len(w) > 0 {
 				t.Errorf("writes %v", w)
@@ -458,4 +496,14 @@ func TestUpdateRefusesAnIdentityChange(t *testing.T) {
 	if resp.Diagnostics.HasError() {
 		t.Fatal(resp.Diagnostics)
 	}
+}
+
+// failingPuts fails every PUT before it reaches the fake, as a broken connection does.
+type failingPuts struct{ base http.RoundTripper }
+
+func (f failingPuts) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPut {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return f.base.RoundTrip(r)
 }

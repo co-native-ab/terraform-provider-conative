@@ -19,7 +19,7 @@ func TestIdentityModifier(t *testing.T) {
 		{"unchanged", types.StringValue("Web"), types.StringValue("Web"), types.StringValue("Web"), false},
 		{"case only", types.StringValue("/subscriptions/a/resourceGroups/RG"), types.StringValue("/subscriptions/a/resourcegroups/rg"), types.StringValue("/subscriptions/a/resourceGroups/RG"), false},
 		{"real change", types.StringValue("web"), types.StringValue("api"), types.StringValue("api"), true},
-		{"unknown", types.StringValue("web"), types.StringUnknown(), types.StringUnknown(), true},
+		{"unknown updates in place", types.StringValue("web"), types.StringUnknown(), types.StringUnknown(), false},
 		{"unknown on create", types.StringNull(), types.StringUnknown(), types.StringUnknown(), false},
 		{"destroy", types.StringValue("web"), types.StringNull(), types.StringNull(), false},
 	}
