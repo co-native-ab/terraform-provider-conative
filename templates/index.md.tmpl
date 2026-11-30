@@ -11,7 +11,9 @@ description: |-
 
 See the [Azure SQL guide](guides/azure-sql-entra-principals) for how the access token, user creation,
 import and retries work, and the [ACME guide](guides/acme-certificates-in-key-vault) for certificates issued
-into Azure Key Vault.
+into Azure Key Vault. The Azure Resource Manager resources, `conative_arm_nsg_inbound_allow_rule` and
+`conative_arm_nsg_outbound_allow_rule`, add Allow rules to shared network security groups and pick their own
+priority.
 
 ## Authentication
 
@@ -51,6 +53,14 @@ ephemeral resource per scope. The Cloudflare API token of a certificate is not a
 write-only argument on the certificate itself. Using write-only arguments needs Terraform 1.11 or later.
 
 {{tffile "examples/provider/provider_acme.tf"}}
+
+### Azure Resource Manager
+
+The `conative_arm_*` resources take a token for `https://management.azure.com/.default` in `arm.access_token`.
+It is needed only when one of them is used, is sensitive, and is never stored or logged. Obtain it from the same
+`azidentity` provider.
+
+{{tffile "examples/provider/provider_arm.tf"}}
 
 ### Supplying the token from a variable
 

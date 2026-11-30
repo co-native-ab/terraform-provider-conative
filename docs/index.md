@@ -2,16 +2,18 @@
 page_title: "conative Provider"
 subcategory: ""
 description: |-
-    Manages resources that the major cloud providers do not cover, or do not cover well. The first area is Azure SQL Database: Microsoft Entra principals as contained database users, their role memberships and their permissions. The second is ACME: certificates from an ACME certificate authority such as Let's Encrypt, issued into Azure Key Vault with DNS-01 challenges in Azure DNS or Cloudflare.
+    Manages resources that the major cloud providers do not cover, or do not cover well. The first area is Azure SQL Database: Microsoft Entra principals as contained database users, their role memberships and their permissions. The second is ACME: certificates from an ACME certificate authority such as Let's Encrypt, issued into Azure Key Vault with DNS-01 challenges in Azure DNS or Cloudflare. The third is Azure Resource Manager: Allow rules in shared network security groups that pick their own priority.
 ---
 
 # conative Provider
 
-Manages resources that the major cloud providers do not cover, or do not cover well. The first area is Azure SQL Database: Microsoft Entra principals as contained database users, their role memberships and their permissions. The second is ACME: certificates from an ACME certificate authority such as Let's Encrypt, issued into Azure Key Vault with DNS-01 challenges in Azure DNS or Cloudflare.
+Manages resources that the major cloud providers do not cover, or do not cover well. The first area is Azure SQL Database: Microsoft Entra principals as contained database users, their role memberships and their permissions. The second is ACME: certificates from an ACME certificate authority such as Let's Encrypt, issued into Azure Key Vault with DNS-01 challenges in Azure DNS or Cloudflare. The third is Azure Resource Manager: Allow rules in shared network security groups that pick their own priority.
 
 See the [Azure SQL guide](guides/azure-sql-entra-principals) for how the access token, user creation,
 import and retries work, and the [ACME guide](guides/acme-certificates-in-key-vault) for certificates issued
-into Azure Key Vault.
+into Azure Key Vault. The Azure Resource Manager resources, `conative_arm_nsg_inbound_allow_rule` and
+`conative_arm_nsg_outbound_allow_rule`, add Allow rules to shared network security groups and pick their own
+priority.
 
 ## Authentication
 
@@ -132,6 +134,43 @@ provider "conative" {
 }
 ```
 
+### Azure Resource Manager
+
+The `conative_arm_*` resources take a token for `https://management.azure.com/.default` in `arm.access_token`.
+It is needed only when one of them is used, is sensitive, and is never stored or logged. Obtain it from the same
+`azidentity` provider.
+
+```terraform
+terraform {
+  # Ephemeral resources need Terraform 1.10 or later.
+  required_version = ">= 1.10.0"
+
+  required_providers {
+    azidentity = {
+      source  = "co-native-ab/azidentity"
+      version = "~> 0.1"
+    }
+    conative = {
+      source = "co-native-ab/conative"
+    }
+  }
+}
+
+provider "azidentity" {}
+
+# One token for Azure Resource Manager, obtained at the start of each run. It is an
+# ephemeral value, so it never reaches the plan or the state.
+ephemeral "azidentity_default_credential" "resource_manager" {
+  scopes = ["https://management.azure.com/.default"]
+}
+
+provider "conative" {
+  arm = {
+    access_token = ephemeral.azidentity_default_credential.resource_manager.access_token
+  }
+}
+```
+
 ### Supplying the token from a variable
 
 A token obtained outside Terraform, for example with `az account get-access-token` or from a pipeline
@@ -174,6 +213,7 @@ provider "conative" {
 ### Optional
 
 - `acme` (Attributes) Settings for the ACME resources. Required only when one of them is used. (see [below for nested schema](#nestedatt--acme))
+- `arm` (Attributes) Settings for the Azure Resource Manager resources (`conative_arm_*`). Required only when one of them is used. (see [below for nested schema](#nestedatt--arm))
 - `azuresql` (Attributes) Settings for Azure SQL Database resources and data sources. Required only when one of them is used. (see [below for nested schema](#nestedatt--azuresql))
 
 <a id="nestedatt--acme"></a>
@@ -188,6 +228,14 @@ Optional:
 - `dns_propagation_check` (Boolean) Whether to wait until the challenge records are visible on the zone's authoritative name servers before the certificate authority is asked to validate them. Default `true`. The check waits five seconds, then queries every name server of the zone directly (UDP, with a fall back to TCP, port 53) every five seconds and trusts only answers that carry the authoritative-answer flag. It needs direct access to port 53 of those name servers and does not work behind a DNS-intercepting proxy or secure web gateway, which answers on their behalf; set this to `false` there. When it is `false` the provider still waits five seconds after writing the records and then lets the certificate authority validate them.
 - `dns_propagation_timeout` (String) How long the propagation check keeps polling, as a Go duration such as `90s` or `5m`, between `10s` and `30m`. Default `2m`. Ignored when `dns_propagation_check` is `false`.
 - `resource_manager_access_token` (String, Sensitive) A Microsoft Entra access token for `https://management.azure.com/.default`, used to write DNS-01 challenge records in Azure DNS. Optional: it is needed only when an order runs (a new certificate or a renewal) for names served by an `azure_dns` block. Refreshing and planning, and plans in which nothing is ordered, do not need it. When an order is planned and the token is missing, the plan fails and names the block.
+
+
+<a id="nestedatt--arm"></a>
+### Nested Schema for `arm`
+
+Required:
+
+- `access_token` (String, Sensitive) A Microsoft Entra access token for `https://management.azure.com/.default`. The provider never signs in by itself, never stores the token and never writes it to logs. Supply it from an ephemeral resource or ephemeral variable.
 
 
 <a id="nestedatt--azuresql"></a>

@@ -1,0 +1,119 @@
+---
+page_title: "{{.Name}} {{.Type}} - {{.ProviderName}}"
+subcategory: ""
+description: |-
+  {{.Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Name}} ({{.Type}})
+
+{{.Description | trimspace}}
+
+{{ if .HasExample -}}
+## Example Usage
+
+{{tffile .ExampleFile}}
+{{- end }}
+
+{{.SchemaMarkdown | trimspace}}
+
+## How the priority is claimed
+
+Each attempt reads the network security group and then, in this order:
+
+1. fails if an outbound Deny rule has a priority from 100 to 4094, because such a rule would override an Allow rule
+   added after it. Keep catch-all Deny rules at 4095 or 4096;
+2. handles a rule with the same name (compared without regard to letter case): an identical outbound Allow rule is
+   adopted (see below), a rule in the `Failed` state is deleted while its etag is unchanged and the attempt
+   starts again, a rule that is still being written is waited for, and any other rule of that name stops the
+   create with "A security rule with this name already exists". A rule that is not yours is never overwritten;
+3. takes the lowest outbound priority from 100 to 4094 that no outbound rule uses. Inbound rules do not count;
+4. writes the rule with `If-None-Match: *`, so that the write fails instead of replacing a rule of the same
+   name, and waits for Azure to finish.
+
+When another writer took the priority first (`SecurityRuleConflict`) or wrote a rule of the same name
+(`412 Precondition Failed`), the next attempt starts at once. When Azure is busy (`429` or
+`AnotherOperationInProgress`) the next attempt waits a random time below 1, 2, 4, 8, 16 and then 30 seconds.
+The create stops after 30 attempts or when the `create` timeout is reached, and reports Azure's last answer.
+Any other answer stops it at once.
+
+A failed create shows one of these summaries:
+
+| Summary | Meaning |
+|---|---|
+| Cannot claim a priority for the security rule | No outbound priority is free, an outbound Deny rule is in the range, or the attempts or the time ran out. |
+| Azure rejected the security rule | Azure refused the rule, for example an invalid address prefix. |
+| A security rule with this name already exists | A rule of the same name exists and is not an identical outbound Allow rule. |
+| Cannot read the network security group | The group could not be read, for example for lack of permission. |
+| Cannot create the security rule | Anything else. |
+
+The `If-None-Match: *` condition on a security rule is not documented by Microsoft. It was measured on API
+version `2024-07-01`, which the provider always uses.
+
+### Adopting an identical rule
+
+If an outbound Allow rule with the same name and the same body (protocol, description, ports, addresses and
+application security groups, with addresses and IDs compared without regard to letter case) already exists,
+the resource takes it over: it records the rule's priority and writes nothing. From then on the resource
+manages that rule, and destroying the resource deletes it. This is also how a create recovers when Azure
+applied the write but the answer was lost.
+
+### Changes, drift and letter case
+
+Changing `name` or `network_security_group_id` replaces the rule; a change in letter case only is not a change.
+Every other argument is updated in place at the same priority, with one write. A change made outside Terraform
+shows as drift in the next plan; a rule deleted outside Terraform is planned for creation, and destroy succeeds
+when the rule or its group is already gone. If the rule becomes a Deny rule or changes direction outside
+Terraform, refresh fails with "The security rule is no longer an outbound Allow rule".
+
+Azure may report address prefixes and application security group IDs in a different letter case than they
+were written. The provider keeps the configured spelling when the values are equal without regard to case.
+Right after an import there is no configured spelling yet, so a case-only difference plans one in-place update
+that writes the configured values; the plan after it is empty.
+
+### Permissions
+
+The identity behind the token needs these Azure RBAC actions on the network security group:
+
+| Operation | Actions |
+|---|---|
+| Create | `Microsoft.Network/networkSecurityGroups/read`, `Microsoft.Network/networkSecurityGroups/securityRules/write`, and `Microsoft.Network/networkSecurityGroups/securityRules/delete` to clean up a same-name rule left in the `Failed` state |
+| Refresh, plan and import | `Microsoft.Network/networkSecurityGroups/read`, `Microsoft.Network/networkSecurityGroups/securityRules/read` |
+| Update | `Microsoft.Network/networkSecurityGroups/securityRules/write` |
+| Destroy | `Microsoft.Network/networkSecurityGroups/securityRules/delete` |
+
+{{ if .HasImport -}}
+## Import
+
+Import is supported using the rule's full Azure Resource Manager ID,
+`/subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.Network/networkSecurityGroups/<nsg>/securityRules/<name>`.
+The ID is kept exactly as typed. Import fails unless the rule is an outbound Allow rule.
+
+The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
+
+{{codefile "shell" .ImportFile}}
+{{- end }}
+
+## Moving from azapi or azurerm
+
+A rule managed as an `azapi_resource` or an `azurerm_network_security_rule` can be taken over with one `moved`
+block, instead of an `import` block plus a `removed` block. The plan shows no change, the apply writes nothing
+to Azure, and the rule keeps its priority. This needs Terraform 1.8 or later.
+
+- Replace the source resource with this resource type, keep the rule's name and match fields, and name the
+  group by its ID. Keep the source provider in `required_providers` until the move has been applied.
+- Only the source's `id` is read; the provider address of the source does not matter.
+- The first refresh after the move reads the rule. If it is not an outbound Allow rule (a Deny rule, or an inbound
+  rule), the plan fails with "Cannot move the security rule", nothing is saved, and the rule stays at its old
+  address.
+- A plan with `-refresh=false` right after the move fails with "The security rule's priority is not in
+  state", because no refresh has read the rule yet. Run `terraform apply` once without `-refresh=false`; the
+  apply saves the priority in state, and later plans work with `-refresh=false` again.
+
+From `azapi_resource`:
+
+{{tffile "examples/resources/conative_arm_nsg_outbound_allow_rule/moved-from-azapi.tf"}}
+
+From `azurerm_network_security_rule`:
+
+{{tffile "examples/resources/conative_arm_nsg_outbound_allow_rule/moved-from-azurerm.tf"}}

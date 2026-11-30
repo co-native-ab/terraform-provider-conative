@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file. The format is b
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0.0, an incompatible change
 bumps the minor version.
 
+## Unreleased
+
+### Added
+
+- `conative_arm_nsg_inbound_allow_rule` and `conative_arm_nsg_outbound_allow_rule`: Allow rules in an Azure
+  network security group that pick their own priority. Create takes the lowest free priority of the rule's
+  direction from 100 to 4094 with a create-only write and tries again when another writer takes it first, so
+  several configurations can add rules to one shared group at the same time. An identical rule of the same name
+  is adopted. Update, import and destroy are supported. The create-only write relies on Azure behaviour that
+  Microsoft does not document, measured on API version `2024-07-01`.
+- The `arm` provider setting, with `access_token`: a Microsoft Entra token for
+  `https://management.azure.com/.default`, required only when an `arm` resource is used.
+- `moved` blocks from `azapi_resource` and `azurerm_network_security_rule` into both resources (Terraform 1.8 or
+  later): the rule keeps its priority and nothing is written to Azure.
+
 ## 0.2.3 (2026-11-21)
 
 ### Changed
