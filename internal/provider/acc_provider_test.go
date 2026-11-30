@@ -70,6 +70,7 @@ func readDataSourceDiagnostics(t *testing.T, server, token, typeName string, cfg
 	acmeType := providerType.(tftypes.Object).AttributeTypes["acme"]
 	providerCfg, err := tfprotov6.NewDynamicValue(providerType, tftypes.NewValue(providerType, map[string]tftypes.Value{
 		"acme": tftypes.NewValue(acmeType, nil),
+		"arm":  tftypes.NewValue(providerType.(tftypes.Object).AttributeTypes["arm"], nil),
 		"azuresql": tftypes.NewValue(settingsType, map[string]tftypes.Value{
 			"server":        tftypes.NewValue(str, server),
 			"access_token":  tftypes.NewValue(str, token),
