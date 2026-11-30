@@ -117,26 +117,17 @@ func (c *Claimer) Claim(ctx context.Context, nsgID, name string, p network.RuleP
 }
 
 // ranOut is the error of a claim that the deadline or a cancellation ended. It names
-// the cause and wraps the last answer from Azure, if there was one. A cancellation is
-// KindOther: the time did not run out.
+// the cause and wraps the last answer from Azure, if there was one. A cancellation of
+// ctx is KindOther: the time did not run out.
 func (c *Claimer) ranOut(ctx context.Context, cause, last error) error {
 	kind, what := KindPriority, "the time to claim a priority ran out"
-	if cancelled(ctx, cause) {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		kind, what = KindOther, "the claim was cancelled"
 	}
 	if last == nil {
 		return &ClaimError{Kind: kind, Err: fmt.Errorf("%s: %w", what, cause)}
 	}
 	return &ClaimError{Kind: kind, Err: fmt.Errorf("%s (%w); the last answer was: %w", what, cause, last)}
-}
-
-// cancelled reports whether a claim ended because ctx was cancelled rather than because
-// its deadline passed. While ctx is live, the cause decides.
-func cancelled(ctx context.Context, cause error) bool {
-	if err := ctx.Err(); err != nil {
-		return errors.Is(err, context.Canceled)
-	}
-	return errors.Is(cause, context.Canceled)
 }
 
 // RetryBusy runs op until it succeeds, fails with an error other than "busy" (429 or
