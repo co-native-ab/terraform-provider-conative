@@ -27,7 +27,8 @@ type fixture struct {
 	client *network.Client
 	certs  *acctest.Certs
 	nsg    string
-	// waits records every backoff pause the claim asked for, before jitter.
+	// waits records the upper bound of every pause the claim asked for: one second
+	// after a lost race, the growing limit of a backoff otherwise.
 	mu    sync.Mutex
 	waits []time.Duration
 }
@@ -50,7 +51,7 @@ func start(t *testing.T) *fixture {
 
 func (f *fixture) claimer(dir nsgrule.Direction) *nsgrule.Claimer {
 	return &nsgrule.Claimer{
-		Client: f.client, Direction: dir, MaxAttempts: 30,
+		Client: f.client, Direction: dir,
 		Sleep: func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
 		Jitter: func(max time.Duration) time.Duration {
 			f.mu.Lock()
@@ -58,6 +59,29 @@ func (f *fixture) claimer(dir nsgrule.Direction) *nsgrule.Claimer {
 			f.waits = append(f.waits, max)
 			return max
 		},
+	}
+}
+
+const superseded = "CanceledAndSupersededDueToAnotherOperation"
+
+// lostReplyLeaves makes the next write apply and lose its answer, and the rule it
+// wrote be in the state when the claim looks again.
+func (f *fixture) lostReplyLeaves(state string) {
+	f.srv.DropNextReply()
+	f.client.SetSleep(func(ctx context.Context, _ time.Duration) error {
+		f.srv.SetState(f.nsg+"/securityRules/web", state)
+		return ctx.Err()
+	})
+}
+
+// deadlineAfter is a pause that works n times and then reports the deadline.
+func deadlineAfter(n int) func(context.Context, time.Duration) error {
+	return func(context.Context, time.Duration) error {
+		if n == 0 {
+			return context.DeadlineExceeded
+		}
+		n--
+		return nil
 	}
 }
 
@@ -118,15 +142,40 @@ func TestClaimTakesLowestFreeAndSetsDirection(t *testing.T) {
 	}
 }
 
-func TestClaimRetriesAConflictAtOnce(t *testing.T) {
+func TestClaimRetriesAConflictAfterAShortPause(t *testing.T) {
 	f := start(t)
 	f.srv.BeforePut(func() { f.srv.Seed(f.nsg, seeded("rival", "Inbound", 100)) })
 	p, err := f.claimer(nsgrule.Inbound).Claim(context.Background(), f.nsg, "web", rule())
 	if err != nil || p != 101 {
 		t.Fatalf("got %d, %v", p, err)
 	}
-	if len(f.waits) != 0 {
-		t.Errorf("a conflict waited: %v", f.waits)
+	if len(f.waits) != 1 || f.waits[0] != time.Second {
+		t.Errorf("pauses %v, want one of up to a second", f.waits)
+	}
+}
+
+// A lost race does not count towards a limit of attempts: the claim goes on until its
+// time runs out.
+func TestClaimKeepsRacingUntilTheDeadline(t *testing.T) {
+	f := start(t)
+	const lost = 50
+	n := 0
+	var seedRival func()
+	seedRival = func() {
+		f.srv.Seed(f.nsg, seeded(fmt.Sprintf("rival%d", n), "Inbound", int64(100+n)))
+		if n++; n < lost {
+			f.srv.BeforePut(seedRival)
+		}
+	}
+	f.srv.BeforePut(seedRival)
+	p, err := f.claimer(nsgrule.Inbound).Claim(context.Background(), f.nsg, "web", rule())
+	if err != nil || p != 100+lost {
+		t.Fatalf("got %d, %v", p, err)
+	}
+	for _, w := range f.waits {
+		if w != time.Second {
+			t.Fatalf("the pause after a lost race grew: %v", f.waits)
+		}
 	}
 }
 
@@ -142,16 +191,34 @@ func TestClaimConflictInAFailedOperationIsRetried(t *testing.T) {
 	}
 }
 
-func TestClaimAdoptsAfterPreconditionFailed(t *testing.T) {
-	f := start(t)
-	// Someone writes the identical rule between the read and the write.
-	f.srv.BeforePut(func() { f.srv.Seed(f.nsg, seeded("web", "Inbound", 250)) })
-	p, err := f.claimer(nsgrule.Inbound).Claim(context.Background(), f.nsg, "web", rule())
-	if err != nil || p != 250 {
-		t.Fatalf("got %d, %v", p, err)
-	}
-	if len(f.writes()) != 1 {
-		t.Errorf("writes %v", f.writes())
+// A 412 to a write that was sent once says that someone else wrote a rule of the name.
+// It is theirs even when it is identical.
+func TestClaimLeavesAnIdenticalRuleSomeoneElseWrote(t *testing.T) {
+	for name, seed := range map[string]func(f *fixture){
+		"before the claim":                    func(f *fixture) { f.srv.Seed(f.nsg, seeded("web", "Inbound", 250)) },
+		"between the read and the write":      func(f *fixture) { f.srv.BeforePut(func() { f.srv.Seed(f.nsg, seeded("web", "Inbound", 250)) }) },
+		"before the claim, in a failed state": func(f *fixture) { r := seeded("web", "Inbound", 250); r.State = "Failed"; f.srv.Seed(f.nsg, r) },
+		"before the claim, being deleted":     func(f *fixture) { r := seeded("web", "Inbound", 250); r.State = "Deleting"; f.srv.Seed(f.nsg, r) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := start(t)
+			seed(f)
+			_, err := f.claimer(nsgrule.Inbound).Claim(context.Background(), f.nsg, "web", rule())
+			if kindOf(t, err) != nsgrule.KindNameTaken || !strings.Contains(err.Error(), "this resource did not create it") {
+				t.Fatalf("got %v", err)
+			}
+			if strings.Contains(err.Error(), "may exist") {
+				t.Errorf("the claim wrote nothing, but says its rule may exist: %v", err)
+			}
+			for _, w := range f.srv.Journal.WritesSince(0) {
+				if w.Method != http.MethodPut || w.IfNoneMatch != "*" {
+					t.Errorf("write %+v, want create-only writes at most", w)
+				}
+			}
+			if r, ok := f.srv.Rule(f.nsg + "/securityRules/web"); !ok || r.Priority != 250 {
+				t.Errorf("the other rule changed: %+v, %v", r, ok)
+			}
+		})
 	}
 }
 
@@ -180,9 +247,8 @@ func TestClaimBacksOffWhenBusyOrThrottled(t *testing.T) {
 func TestClaimBackoffGrowsAndIsCapped(t *testing.T) {
 	f := start(t)
 	c := f.claimer(nsgrule.Inbound)
-	c.MaxAttempts = 8
+	c.Sleep = deadlineAfter(7)
 	for range 8 {
-		f.srv.Busy()
 		f.srv.FailNext(http.MethodGet, http.StatusTooManyRequests, "")
 	}
 	_, err := c.Claim(context.Background(), f.nsg, "web", rule())
@@ -200,27 +266,27 @@ func TestClaimBackoffGrowsAndIsCapped(t *testing.T) {
 	}
 }
 
-func TestClaimDeletesAFailedRuleThenCreates(t *testing.T) {
+// The claim deletes a rule in the Failed state only when its own write left it.
+func TestClaimDeletesTheFailedRuleItWroteThenCreates(t *testing.T) {
 	f := start(t)
-	r := seeded("web", "Inbound", 300)
-	r.State = "Failed"
-	f.srv.Seed(f.nsg, r)
-	etag := f.srv.Etag(f.nsg)
+	f.srv.LeaveFailed(superseded)
 	p, err := f.claimer(nsgrule.Inbound).Claim(context.Background(), f.nsg, "web", rule())
 	if err != nil || p != 100 {
 		t.Fatalf("got %d, %v", p, err)
 	}
 	w := f.srv.Journal.WritesSince(0)
-	if len(w) != 2 || w[0].Method != http.MethodDelete || w[0].IfMatch != etag || w[1].Method != http.MethodPut || w[1].IfNoneMatch != "*" {
-		t.Errorf("writes %+v", w)
+	if len(w) != 3 || w[0].Method != http.MethodPut || w[1].Method != http.MethodDelete || w[1].IfMatch == "" ||
+		w[2].Method != http.MethodPut || w[2].IfNoneMatch != "*" {
+		t.Errorf("writes %+v, want the create, a conditional delete and the create again", w)
+	}
+	if r, _ := f.srv.Rule(f.nsg + "/securityRules/web"); r.State != "Succeeded" {
+		t.Errorf("rule %+v", r)
 	}
 }
 
 func TestClaimFailedRuleWithoutEtagDeletesNothing(t *testing.T) {
 	f := start(t)
-	r := seeded("web", "Inbound", 300)
-	r.State = "Failed"
-	f.srv.Seed(f.nsg, r)
+	f.srv.LeaveFailed(superseded)
 	c := f.claimer(nsgrule.Inbound)
 	// Azure always reports an etag; drop it on the way to the client.
 	c.Client = withoutEtags(t, f)
@@ -228,66 +294,71 @@ func TestClaimFailedRuleWithoutEtagDeletesNothing(t *testing.T) {
 	if kindOf(t, err) != nsgrule.KindOther || !strings.Contains(err.Error(), "no etag") {
 		t.Fatalf("got %v", err)
 	}
-	if len(f.writes()) != 0 {
-		t.Errorf("writes %v", f.writes())
+	if w := f.writes(); len(w) != 1 || w[0] != "PUT *" {
+		t.Errorf("writes %v, want the create only", w)
 	}
 }
 
 func TestClaimBacksOffWhenTheConditionalDeleteLoses(t *testing.T) {
 	f := start(t)
-	r := seeded("web", "Inbound", 300)
-	r.State = "Failed"
-	f.srv.Seed(f.nsg, r)
+	f.srv.LeaveFailed(superseded)
 	f.srv.FailNext(http.MethodDelete, http.StatusPreconditionFailed, "PreconditionFailed")
 	p, err := f.claimer(nsgrule.Inbound).Claim(context.Background(), f.nsg, "web", rule())
 	if err != nil || p != 100 {
 		t.Fatalf("got %d, %v", p, err)
 	}
-	if len(f.waits) != 1 {
-		t.Errorf("waits %v, want one backoff", f.waits)
+	if len(f.waits) != 2 || f.waits[1] != 2*time.Second {
+		t.Errorf("waits %v, want a backoff after the failed operation and a longer one after the lost delete", f.waits)
 	}
 }
 
 func TestClaimFailsWhenTheConditionalDeleteFails(t *testing.T) {
 	f := start(t)
-	r := seeded("web", "Inbound", 300)
-	r.State = "Failed"
-	f.srv.Seed(f.nsg, r)
+	f.srv.LeaveFailed(superseded)
 	f.srv.FailNext(http.MethodDelete, http.StatusForbidden, "AuthorizationFailed")
 	_, err := f.claimer(nsgrule.Inbound).Claim(context.Background(), f.nsg, "web", rule())
 	if kindOf(t, err) != nsgrule.KindOther || !strings.Contains(err.Error(), "AuthorizationFailed") {
 		t.Fatalf("got %v", err)
 	}
+	if !strings.Contains(err.Error(), "may exist in Azure all the same, as "+f.nsg+"/securityRules/web") {
+		t.Errorf("the error does not say that the rule is left behind: %v", err)
+	}
 }
 
 func TestClaimWaitsForATransitionalState(t *testing.T) {
 	f := start(t)
-	r := seeded("web", "Inbound", 300)
-	r.State = "Updating"
-	f.srv.Seed(f.nsg, r)
+	f.lostReplyLeaves("Updating")
 	c := f.claimer(nsgrule.Inbound)
 	c.Jitter = func(max time.Duration) time.Duration {
-		f.waits = append(f.waits, max)
-		f.srv.SetState(f.nsg+"/securityRules/web", "Succeeded")
+		// The first pause follows the 412 to the repeated write, the second waits for the rule.
+		if f.waits = append(f.waits, max); len(f.waits) == 2 {
+			f.srv.SetState(f.nsg+"/securityRules/web", "Succeeded")
+		}
 		return 0
 	}
 	p, err := c.Claim(context.Background(), f.nsg, "web", rule())
-	if err != nil || p != 300 || len(f.waits) != 1 {
+	if err != nil || p != 100 || len(f.waits) != 2 {
 		t.Fatalf("got %d, %v, waits %v", p, err, f.waits)
+	}
+	if w := f.writes(); len(w) != 2 {
+		t.Errorf("writes %v, want the create and its repeat", w)
 	}
 }
 
-func TestClaimGivesUpAfterMaxAttempts(t *testing.T) {
+func TestClaimWaitsForItsRuleUntilTheDeadline(t *testing.T) {
 	f := start(t)
-	r := seeded("web", "Inbound", 300)
-	r.State = "Updating"
-	f.srv.Seed(f.nsg, r)
-	_, err := f.claimer(nsgrule.Inbound).Claim(context.Background(), f.nsg, "web", rule())
-	if kindOf(t, err) != nsgrule.KindPriority || !strings.Contains(err.Error(), "30 attempts") || !strings.Contains(err.Error(), "Updating") {
+	f.lostReplyLeaves("Updating")
+	c := f.claimer(nsgrule.Inbound)
+	c.Sleep = deadlineAfter(40)
+	_, err := c.Claim(context.Background(), f.nsg, "web", rule())
+	if kindOf(t, err) != nsgrule.KindPriority || !strings.Contains(err.Error(), "ran out") || !strings.Contains(err.Error(), "Updating") {
 		t.Fatalf("got %v", err)
 	}
-	if len(f.waits) != 30 {
-		t.Errorf("%d waits", len(f.waits))
+	if !strings.Contains(err.Error(), "may exist in Azure all the same, as "+f.nsg+"/securityRules/web") {
+		t.Errorf("the error does not say that the rule is left behind: %v", err)
+	}
+	if len(f.waits) != 41 {
+		t.Errorf("%d pauses, want every one the deadline allowed", len(f.waits))
 	}
 }
 
@@ -380,6 +451,77 @@ func TestClaimTransportFailureOnCreateIsNotARejection(t *testing.T) {
 	if kindOf(t, err) != nsgrule.KindOther || !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("got %v", err)
 	}
+	if !strings.Contains(err.Error(), "may exist in Azure all the same, as "+f.nsg+"/securityRules/web") {
+		t.Errorf("a write without an answer may have created the rule, and the error does not say so: %v", err)
+	}
+}
+
+// A write that Azure accepted and whose operation can no longer be polled may have
+// created the rule. The claim fails, and its error names the rule.
+func TestClaimSaysTheRuleMayExistWhenItsOperationIsLost(t *testing.T) {
+	f := start(t)
+	f.srv.LoseOperation()
+	_, err := f.claimer(nsgrule.Inbound).Claim(context.Background(), f.nsg, "web", rule())
+	if kindOf(t, err) != nsgrule.KindRejected || !strings.Contains(err.Error(), "poll of the operation") {
+		t.Fatalf("got %v", err)
+	}
+	if !strings.Contains(err.Error(), "may exist in Azure all the same, as "+f.nsg+"/securityRules/web") || !strings.Contains(err.Error(), "import it or delete it") {
+		t.Errorf("the error does not say that the rule may exist and what to do: %v", err)
+	}
+	if _, ok := f.srv.Rule(f.nsg + "/securityRules/web"); !ok {
+		t.Error("the fake did not keep the rule; the test does not show the case")
+	}
+}
+
+// An answer to a write that was sent once leaves no rule behind, so the error does not
+// send the user looking for one.
+func TestClaimRejectedWriteLeavesNoRuleToLookFor(t *testing.T) {
+	f := start(t)
+	f.srv.FailNext(http.MethodPut, http.StatusBadRequest, "InvalidRequestFormat")
+	_, err := f.claimer(nsgrule.Inbound).Claim(context.Background(), f.nsg, "web", rule())
+	if kindOf(t, err) != nsgrule.KindRejected || strings.Contains(err.Error(), "may exist") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestClaimBacksOffWhenUnavailableOrSuperseded(t *testing.T) {
+	for name, control := range map[string]func(*azurenetworkfake.Server){
+		"503 to the write": func(s *azurenetworkfake.Server) {
+			s.FailNext(http.MethodPut, http.StatusServiceUnavailable, "ServiceUnavailable")
+		},
+		"503 to the read":      func(s *azurenetworkfake.Server) { s.FailNext(http.MethodGet, http.StatusServiceUnavailable, "") },
+		"superseded operation": func(s *azurenetworkfake.Server) { s.FailOperation(superseded) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := start(t)
+			control(f.srv)
+			p, err := f.claimer(nsgrule.Inbound).Claim(context.Background(), f.nsg, "web", rule())
+			if err != nil || p != 100 {
+				t.Fatalf("got %d, %v", p, err)
+			}
+			if len(f.waits) != 1 {
+				t.Errorf("waits %v, want one backoff", f.waits)
+			}
+		})
+	}
+}
+
+// A superseded operation may still have created the rule: the claim takes it.
+func TestClaimAdoptsItsRuleAfterASupersededOperation(t *testing.T) {
+	f := start(t)
+	f.srv.LeaveFailed(superseded)
+	c := f.claimer(nsgrule.Inbound)
+	c.Jitter = func(time.Duration) time.Duration {
+		f.srv.SetState(f.nsg+"/securityRules/web", "Succeeded")
+		return 0
+	}
+	p, err := c.Claim(context.Background(), f.nsg, "web", rule())
+	if err != nil || p != 100 {
+		t.Fatalf("got %d, %v", p, err)
+	}
+	if w := f.writes(); len(w) != 1 {
+		t.Errorf("writes %v, want the create only", w)
+	}
 }
 
 func TestClaimFailureKinds(t *testing.T) {
@@ -437,7 +579,7 @@ func TestClaimConcurrentWritersPerDirection(t *testing.T) {
 				other = "Inbound"
 			}
 			f.srv.Seed(f.nsg, seeded("other", other, 100))
-			const writers = 24
+			const writers = 100
 			var wg sync.WaitGroup
 			var failed atomic.Int32
 			got := make([]int64, writers)
@@ -455,7 +597,7 @@ func TestClaimConcurrentWritersPerDirection(t *testing.T) {
 			seen := map[int64]bool{}
 			for _, p := range got {
 				if p < 100 || p >= 100+writers || seen[p] {
-					t.Errorf("priorities %v are not 24 distinct values from 100", got)
+					t.Errorf("priorities %v are not %d distinct values from 100", got, writers)
 					break
 				}
 				seen[p] = true
@@ -520,7 +662,7 @@ func TestRetryBusy(t *testing.T) {
 // An update or delete waits out a busy group until its timeout, however many attempts
 // that takes; it does not stop after the attempts a claim is bounded by.
 func TestRetryBusyRunsUntilTheDeadline(t *testing.T) {
-	const busy = nsgrule.DefaultMaxAttempts + 10
+	const busy = 40
 	f := start(t)
 	for range busy {
 		f.srv.Busy()
@@ -636,17 +778,19 @@ func TestClaimEndsWhenAPauseFails(t *testing.T) {
 	interrupted := errors.New("pause interrupted")
 	for name, setup := range map[string]func(f *fixture){
 		"back-off": func(f *fixture) { f.srv.Busy() },
-		"wait": func(f *fixture) {
-			r := seeded("web", "Inbound", 300)
-			r.State = "Updating"
-			f.srv.Seed(f.nsg, r)
-		},
+		"wait":     func(f *fixture) { f.lostReplyLeaves("Updating") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := start(t)
 			setup(f)
 			c := f.claimer(nsgrule.Inbound)
-			c.Sleep = func(context.Context, time.Duration) error { return interrupted }
+			c.Sleep = func(_ context.Context, d time.Duration) error {
+				// The pause after the 412 to the repeated write passes; the next one fails.
+				if name == "wait" && d == time.Second && len(f.waits) == 1 {
+					return nil
+				}
+				return interrupted
+			}
 			_, err := c.Claim(context.Background(), f.nsg, "web", rule())
 			if kindOf(t, err) != nsgrule.KindPriority || !errors.Is(err, interrupted) {
 				t.Fatalf("got %v", err)

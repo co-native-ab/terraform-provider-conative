@@ -71,6 +71,7 @@ type Server struct {
 	drop      bool
 	beforePut func()
 	failOp    string
+	leaveOp   string
 	slowOp    bool
 	loseOp    bool
 	delays    map[string]time.Duration
@@ -254,6 +255,10 @@ func (s *Server) BeforePut(f func()) { s.mu.Lock(); s.beforePut = f; s.mu.Unlock
 // Failed with the code.
 func (s *Server) FailOperation(code string) { s.mu.Lock(); s.failOp = code; s.mu.Unlock() }
 
+// LeaveFailed makes the next write apply, leave the rule in the Failed state, and start
+// an operation that ends Failed with the code.
+func (s *Server) LeaveFailed(code string) { s.mu.Lock(); s.leaveOp = code; s.mu.Unlock() }
+
 // SlowOperation makes the next operation answer InProgress, with Retry-After, on its
 // first poll.
 func (s *Server) SlowOperation() { s.mu.Lock(); s.slowOp = true; s.mu.Unlock() }
@@ -279,7 +284,7 @@ func (s *Server) Reset() {
 	defer s.mu.Unlock()
 	s.nsgs = map[string]*nsg{}
 	s.failNext, s.busy, s.throttle, s.drop, s.beforePut, s.failOp, s.slowOp, s.loseOp = nil, 0, false, false, nil, "", false, false
-	s.delays = nil
+	s.delays, s.leaveOp = nil, ""
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -452,7 +457,11 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request, n *nsg, name string
 			}
 		}
 	}
-	s.newOperation(w, r, "")
+	code := s.leaveOp
+	if code != "" {
+		s.leaveOp, existing.State = "", "Failed"
+	}
+	s.newOperation(w, r, code)
 	writeJSON(w, status, s.ruleJSON(n, existing))
 }
 

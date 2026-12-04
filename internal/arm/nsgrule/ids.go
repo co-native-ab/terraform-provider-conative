@@ -1,7 +1,9 @@
 package nsgrule
 
 import (
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -64,12 +66,31 @@ func ParseRuleID(raw string) (RuleID, error) {
 	}, nil
 }
 
-// segments splits an ID that starts with a slash into its segments.
+// segments splits an ID that starts with a slash into its segments. A segment of dots
+// only is refused: in a URL path it would name another resource.
 func segments(raw string) ([]string, bool) {
 	if !strings.HasPrefix(raw, "/") {
 		return nil, false
 	}
-	return strings.Split(raw[1:], "/"), true
+	segs := strings.Split(raw[1:], "/")
+	for _, s := range segs {
+		if s == "." || s == ".." {
+			return nil, false
+		}
+	}
+	return segs, true
+}
+
+// ruleName is the form Azure accepts for the name of a security rule.
+var ruleName = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_.-]{0,78}[A-Za-z0-9_])?$`)
+
+// CheckRuleName reports why a name is not one Azure accepts for a security rule.
+func CheckRuleName(name string) error {
+	if !ruleName.MatchString(name) {
+		return errors.New("must be 1 to 80 characters: letters, digits, underscores, periods and hyphens, " +
+			"starting with a letter or digit and ending with a letter, digit or underscore")
+	}
+	return nil
 }
 
 // RuleIDFor builds the ID of the rule name in the group nsgID, keeping nsgID as given.

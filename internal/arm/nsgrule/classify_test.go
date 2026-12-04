@@ -39,6 +39,10 @@ func TestClassify(t *testing.T) {
 		{"busy create", apiErr(409, "AnotherOperationInProgress"), StepCreate, Backoff, 0},
 		{"busy delete", apiErr(409, "AnotherOperationInProgress"), StepDelete, Backoff, 0},
 		{"busy in a failed operation", apiErr(0, "AnotherOperationInProgress"), StepCreate, Backoff, 0},
+		{"unavailable create", apiErr(503, "ServiceUnavailable"), StepCreate, Backoff, 0},
+		{"unavailable read", apiErr(503, ""), StepReadNSG, Backoff, 0},
+		{"unavailable delete", apiErr(503, ""), StepDelete, Backoff, 0},
+		{"superseded operation", apiErr(0, "CanceledAndSupersededDueToAnotherOperation"), StepCreate, Backoff, 0},
 		{"forbidden read", apiErr(403, "AuthorizationFailed"), StepReadNSG, Fail, KindReadNSG},
 		{"missing group", apiErr(404, "ResourceNotFound"), StepReadNSG, Fail, KindReadNSG},
 		{"rejected body", apiErr(400, "InvalidRequestFormat"), StepCreate, Fail, KindRejected},
@@ -117,7 +121,8 @@ func TestClassifyDeadlineOnlyWhenTheContextIsDone(t *testing.T) {
 }
 
 func TestIsBusy(t *testing.T) {
-	for _, err := range []error{apiErr(429, ""), apiErr(409, "AnotherOperationInProgress"), apiErr(0, "AnotherOperationInProgress"), fmt.Errorf("w: %w", apiErr(429, ""))} {
+	for _, err := range []error{apiErr(429, ""), apiErr(409, "AnotherOperationInProgress"), apiErr(0, "AnotherOperationInProgress"), fmt.Errorf("w: %w", apiErr(429, "")),
+		apiErr(503, ""), apiErr(0, "CanceledAndSupersededDueToAnotherOperation")} {
 		if !IsBusy(err) {
 			t.Errorf("IsBusy(%v) = false", err)
 		}

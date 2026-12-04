@@ -10,18 +10,18 @@ import (
 )
 
 const (
-	// DefaultMaxAttempts bounds the attempts of one claim.
-	DefaultMaxAttempts = 30
 	// maxBackoff caps the pause before a repeated attempt.
 	maxBackoff = 30 * time.Second
+	// racePause is the upper bound of the pause after a lost race for a priority or a
+	// name. It stays short and does not grow: of n claims racing for one group, one
+	// wins each round, so the last needs n rounds.
+	racePause = time.Second
 )
 
 // Claimer creates Allow rules of one direction at the lowest free priority.
 type Claimer struct {
 	Client    *network.Client
 	Direction Direction
-	// MaxAttempts bounds the attempts; zero means DefaultMaxAttempts.
-	MaxAttempts int
 	// Sleep waits for a duration or until the context is done.
 	Sleep func(context.Context, time.Duration) error
 	// Jitter returns a random duration below max.
@@ -45,47 +45,66 @@ func pause(ctx context.Context, sleep func(context.Context, time.Duration) error
 // free priority of the claimer's direction, and returns that priority. The direction
 // and access of p are set by the claimer. Each attempt reads the group afresh; see
 // Decide for what an attempt does and Classify for how failed requests are handled.
+// Attempts go on until ctx is done, so ctx carries the time limit of the claim.
 // Every failure is a *ClaimError.
 func (c *Claimer) Claim(ctx context.Context, nsgID, name string, p network.RuleProperties) (int64, error) {
 	p.Direction, p.Access, p.ProvisioningState = string(c.Direction), "Allow", ""
 	want := BodyOf(p)
 	ruleID := RuleIDFor(nsgID, name)
-	attempts := c.MaxAttempts
-	if attempts <= 0 {
-		attempts = DefaultMaxAttempts
-	}
 
 	var last error
+	// wrote is set once a write of this claim may have created the rule.
+	wrote := false
+	// backoffs counts the growing pauses so far.
+	backoffs := 0
+	// left adds, to the error that ends a claim after such a write, that the rule may exist.
+	left := func(err error) error {
+		var ce *ClaimError
+		if !wrote || !errors.As(err, &ce) {
+			return err
+		}
+		return &ClaimError{Kind: ce.Kind, Err: fmt.Errorf(
+			"%w. The rule may exist in Azure all the same, as %s. Check it; if it exists, import it or delete it before "+
+				"the next apply, which does not adopt it", ce.Err, ruleID)}
+	}
+	backoff := func() error {
+		serr := pause(ctx, c.Sleep, c.Jitter, backoffs)
+		backoffs++
+		if serr != nil {
+			return left(c.ranOut(ctx, serr, last))
+		}
+		return nil
+	}
 	// retry reports, for a failed request, whether the loop goes on, after the pause the
 	// class asks for; it returns the error that ends the claim otherwise.
-	retry := func(n int, err error, step Step) error {
+	retry := func(err error, step Step) error {
 		class, kind := Classify(ctx, err, step)
 		if kind == KindPriority {
-			return c.ranOut(ctx, err, last)
+			return left(c.ranOut(ctx, err, last))
 		}
 		last = err
 		switch class {
 		case RetryNow:
-			return nil
-		case Backoff:
-			if serr := pause(ctx, c.Sleep, c.Jitter, n); serr != nil {
-				return c.ranOut(ctx, serr, last)
+			if serr := c.Sleep(ctx, c.Jitter(racePause)); serr != nil {
+				return left(c.ranOut(ctx, serr, last))
 			}
 			return nil
+		case Backoff:
+			return backoff()
 		default:
-			return &ClaimError{Kind: kind, Err: err}
+			return left(&ClaimError{Kind: kind, Err: err})
 		}
 	}
 
-	for n := range attempts {
+	for {
 		nsg, err := c.Client.GetNSG(ctx, nsgID)
 		if err != nil {
-			if stop := retry(n, err, StepReadNSG); stop != nil {
+			if stop := retry(err, StepReadNSG); stop != nil {
 				return 0, stop
 			}
 			continue
 		}
-		act := Decide(nsg, name, want, c.Direction)
+		act := Decide(nsg, name, want, c.Direction, wrote)
 		switch act.Kind {
 		case ActFail:
 			return 0, act.Err
@@ -93,27 +112,27 @@ func (c *Claimer) Claim(ctx context.Context, nsgID, name string, p network.RuleP
 			return act.Priority, nil
 		case ActWait:
 			last = fmt.Errorf("the rule %q is in the %s state", name, act.State)
-			if serr := pause(ctx, c.Sleep, c.Jitter, n); serr != nil {
-				return 0, c.ranOut(ctx, serr, last)
+			if stop := backoff(); stop != nil {
+				return 0, stop
 			}
 		case ActDeleteFailed:
 			if _, err := c.Client.DeleteRule(ctx, ruleID, act.Etag); err != nil {
-				if stop := retry(n, err, StepDelete); stop != nil {
+				if stop := retry(err, StepDelete); stop != nil {
 					return 0, stop
 				}
 			}
 		case ActCreate:
 			p.Priority = act.Priority
-			err := c.Client.CreateRule(ctx, ruleID, p)
+			mayExist, err := c.Client.CreateRule(ctx, ruleID, p)
 			if err == nil {
 				return act.Priority, nil
 			}
-			if stop := retry(n, err, StepCreate); stop != nil {
+			wrote = wrote || mayExist
+			if stop := retry(err, StepCreate); stop != nil {
 				return 0, stop
 			}
 		}
 	}
-	return 0, &ClaimError{Kind: KindPriority, Err: fmt.Errorf("no priority was claimed in %d attempts; the last answer was: %w", attempts, last)}
 }
 
 // ranOut is the error of a claim that the deadline or a cancellation ended. It names

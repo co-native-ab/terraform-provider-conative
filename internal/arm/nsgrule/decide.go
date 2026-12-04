@@ -37,13 +37,14 @@ type ActionKind int
 const (
 	// ActFail ends the claim with Action.Err.
 	ActFail ActionKind = iota
-	// ActAdopt takes over an identical rule of the same name at Action.Priority.
+	// ActAdopt takes the identical rule a write of this claim created, at
+	// Action.Priority.
 	ActAdopt
-	// ActDeleteFailed deletes the same-name rule in the Failed state while its etag is
-	// Action.Etag, then reads again.
+	// ActDeleteFailed deletes the rule a write of this claim left in the Failed state
+	// while its etag is Action.Etag, then reads again.
 	ActDeleteFailed
-	// ActWait waits for the same-name rule to leave a transitional state, then reads
-	// again.
+	// ActWait waits for the rule a write of this claim created to leave a transitional
+	// state, then reads again.
 	ActWait
 	// ActCreate writes the rule, create-only, at Action.Priority.
 	ActCreate
@@ -72,7 +73,12 @@ func IsAllow(r network.RuleProperties, dir Direction) bool {
 // fresh snapshot of the group. The checks run in a fixed order: a Deny rule of the
 // direction in the claim range, then a rule of the same name, then the lowest free
 // priority.
-func Decide(nsg network.NSG, name string, want Body, dir Direction) Action {
+//
+// wrote says that an earlier write of this claim may have created the rule. Only then
+// is a rule of the same name this claim's to adopt, wait for or delete. Any other rule
+// of the name belongs to someone else, whatever its body: another resource instance
+// may be about to delete it, or another configuration may manage it.
+func Decide(nsg network.NSG, name string, want Body, dir Direction, wrote bool) Action {
 	if deny, ok := lowestDeny(nsg.Rules, dir); ok {
 		return fail(KindPriority,
 			"the %s Deny rule %q at priority %d would override any Allow rule added after it; "+
@@ -83,7 +89,7 @@ func Decide(nsg network.NSG, name string, want Body, dir Direction) Action {
 		if !strings.EqualFold(r.Name, name) {
 			continue
 		}
-		return decideSameName(r, want, dir)
+		return decideSameName(r, want, dir, wrote)
 	}
 	used := map[int64]bool{}
 	for _, r := range nsg.Rules {
@@ -114,13 +120,19 @@ func lowestDeny(rules []network.Rule, dir Direction) (network.Rule, bool) {
 	return found, ok
 }
 
-func decideSameName(r network.Rule, want Body, dir Direction) Action {
+func decideSameName(r network.Rule, want Body, dir Direction, wrote bool) Action {
 	p := r.Properties
 	switch {
 	case !IsAllow(p, dir):
 		return fail(KindNameTaken, "rule exists but is not an %s Allow rule: %q is an %s %s rule", dir.Lower(), r.Name, p.Direction, p.Access)
 	case !BodyOf(p).Equal(want):
 		return fail(KindNameTaken, "a different rule named %q already exists; it is never overwritten", r.Name)
+	case !wrote:
+		return fail(KindNameTaken,
+			"the rule %q already exists (provisioning state %s) and this resource did not create it, so it is "+
+				"neither adopted nor changed. To manage it with this resource, import it by its ID. If another "+
+				"resource in this configuration deletes it in the same apply, apply again",
+			r.Name, p.ProvisioningState)
 	case strings.EqualFold(p.ProvisioningState, "Succeeded"):
 		return Action{Kind: ActAdopt, Priority: p.Priority}
 	case strings.EqualFold(p.ProvisioningState, "Failed") && r.Etag == "":

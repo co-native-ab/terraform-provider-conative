@@ -25,20 +25,23 @@ type Class int
 const (
 	// Fail ends the claim.
 	Fail Class = iota
-	// RetryNow reads the group again at once.
+	// RetryNow reads the group again after a short pause: the claim lost a race for a
+	// priority or a name.
 	RetryNow
 	// Backoff waits, then reads the group again.
 	Backoff
 )
 
 const (
-	codeConflict = "SecurityRuleConflict"
-	codeBusy     = "AnotherOperationInProgress"
+	codeConflict   = "SecurityRuleConflict"
+	codeBusy       = "AnotherOperationInProgress"
+	codeSuperseded = "CanceledAndSupersededDueToAnotherOperation"
 
 	// The HTTP statuses Classify reads, spelled out so that the package needs no
 	// networking import.
 	statusPreconditionFailed = 412
 	statusTooManyRequests    = 429
+	statusServiceUnavailable = 503
 )
 
 // Classify decides what a claim does after a failed request, from the answer's status
@@ -78,9 +81,14 @@ func Classify(ctx context.Context, err error, step Step) (Class, Kind) {
 	}
 }
 
-// IsBusy reports whether Azure asked the caller to wait: 429, or another operation in
-// progress on the group.
+// IsBusy reports whether the answer says to wait and send the request again: 429, 503,
+// another operation in progress on the group, or an operation that another one
+// cancelled and superseded.
 func IsBusy(err error) bool {
 	var ae *network.APIError
-	return errors.As(err, &ae) && (ae.Status == statusTooManyRequests || ae.Code == codeBusy)
+	if !errors.As(err, &ae) {
+		return false
+	}
+	return ae.Status == statusTooManyRequests || ae.Status == statusServiceUnavailable ||
+		ae.Code == codeBusy || ae.Code == codeSuperseded
 }

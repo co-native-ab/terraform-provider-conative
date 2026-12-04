@@ -242,12 +242,12 @@ func TestDelete(t *testing.T) {
 			f.srv.Busy()
 		}, "", 1},
 		"throttled": {func(f *ruleFixture) { f.srv.Throttle() }, "", 1},
-		"busy for longer than a claim's attempts": {func(f *ruleFixture) {
+		"busy many times": {func(f *ruleFixture) {
 			f.seed("web", "Inbound", "Allow", 100)
-			for range nsgrule.DefaultMaxAttempts + 10 {
+			for range 40 {
 				f.srv.Busy()
 			}
-		}, "", nsgrule.DefaultMaxAttempts + 10},
+		}, "", 40},
 		"refused": {func(f *ruleFixture) {
 			f.srv.FailNext(http.MethodDelete, http.StatusForbidden, "AuthorizationFailed")
 		}, "AuthorizationFailed", 0},
@@ -333,10 +333,15 @@ func TestCreateErrorSummaries(t *testing.T) {
 		{"read refused", "Cannot read the network security group", "AuthorizationFailed", func(f *ruleFixture) {
 			f.srv.FailNext(http.MethodGet, http.StatusForbidden, "AuthorizationFailed")
 		}},
-		{"other", "Cannot create the security rule", "AuthorizationFailed", func(f *ruleFixture) {
+		{"name taken by an identical rule", "A security rule with this name already exists", "import it by its ID", func(f *ruleFixture) {
 			f.seed("web", "Inbound", "Allow", 300)
-			f.srv.SetState(f.nsg+"/securityRules/web", "Failed")
+		}},
+		{"other", "Cannot create the security rule", "AuthorizationFailed", func(f *ruleFixture) {
+			f.srv.LeaveFailed("CanceledAndSupersededDueToAnotherOperation")
 			f.srv.FailNext(http.MethodDelete, http.StatusForbidden, "AuthorizationFailed")
+		}},
+		{"operation lost", "Azure rejected the security rule", "The rule may exist in Azure all the same", func(f *ruleFixture) {
+			f.srv.LoseOperation()
 		}},
 	}
 	for _, c := range cases {
@@ -414,9 +419,19 @@ func TestCreateSetsStateWithoutReadingBack(t *testing.T) {
 
 func TestCreateHonoursTheCreateTimeout(t *testing.T) {
 	f := newRuleFixture(t, nsgrule.Inbound)
-	f.seed("web", "Inbound", "Allow", 300)
-	f.srv.SetState(f.nsg+"/securityRules/web", "Updating")
-	f.res.data.(*providerData).arm.sleep = func(ctx context.Context, d time.Duration) error {
+	// The create's answer is lost and the rule it wrote stays in a transitional state.
+	arm := f.res.data.(*providerData).arm
+	f.srv.DropNextReply()
+	arm.client.SetSleep(func(ctx context.Context, _ time.Duration) error {
+		f.srv.SetState(f.nsg+"/securityRules/web", "Updating")
+		return ctx.Err()
+	})
+	pauses := 0
+	arm.sleep = func(ctx context.Context, _ time.Duration) error {
+		// The pause after the 412 to the repeated write passes; the wait for the rule does not.
+		if pauses++; pauses == 1 {
+			return nil
+		}
 		<-ctx.Done()
 		return ctx.Err()
 	}

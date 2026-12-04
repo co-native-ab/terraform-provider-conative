@@ -181,6 +181,9 @@ type response struct {
 	status int
 	header http.Header
 	body   []byte
+	// unanswered is set when a send of the request ended without an answer, so that
+	// Azure may have applied it. do sets it on a failed request too.
+	unanswered bool
 }
 
 // do sends one request to rawURL. headers are the only conditional headers it sends.
@@ -193,20 +196,20 @@ func (c *Client) do(ctx context.Context, method, rawURL, template string, header
 		}
 		payload = b
 	}
-	var last error
+	unanswered := false
 	for attempt := 1; ; attempt++ {
 		r, err := c.send(ctx, method, rawURL, template, headers, payload)
-		if err == nil || ctx.Err() != nil || attempt == transportAttempts {
-			return r, err
-		}
 		var transport *transportError
-		if !errors.As(err, &transport) {
+		if errors.As(err, &transport) {
+			unanswered = true
+		}
+		r.unanswered = unanswered
+		if transport == nil || ctx.Err() != nil || attempt == transportAttempts {
 			return r, err
 		}
-		last = err
 		tflog.Debug(ctx, "resource manager request failed before an answer; sending it again", map[string]any{"method": method, "path": template, "attempt": attempt})
 		if serr := c.sleep(ctx, transportPause); serr != nil {
-			return response{}, fmt.Errorf("%w (after: %w)", serr, last)
+			return r, fmt.Errorf("%w (after: %w)", serr, err)
 		}
 	}
 }
@@ -244,15 +247,21 @@ func (c *Client) send(ctx context.Context, method, rawURL, template string, head
 		return response{}, &transportError{err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
-	tflog.Debug(ctx, "resource manager request", map[string]any{"method": method, "path": template, "status": resp.StatusCode})
+	fields := map[string]any{"method": method, "path": template, "status": resp.StatusCode}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
 	if err != nil {
+		tflog.Debug(ctx, "resource manager request", fields)
 		return response{}, &transportError{err: fmt.Errorf("cannot read the answer: %w", err)}
 	}
 	out := response{status: resp.StatusCode, header: resp.Header, body: data}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return out, apiError(resp.StatusCode, data)
+		ae := apiError(resp.StatusCode, data)
+		// The code tells a lost race for a priority from a rejected rule; both answer 400.
+		fields["code"] = ae.Code
+		tflog.Debug(ctx, "resource manager request", fields)
+		return out, ae
 	}
+	tflog.Debug(ctx, "resource manager request", fields)
 	return out, nil
 }
 
@@ -305,14 +314,17 @@ type ruleBody struct {
 }
 
 // CreateRule writes a rule only if no rule of that name exists (If-None-Match: *), and
-// waits for the operation to finish.
-func (c *Client) CreateRule(ctx context.Context, ruleID string, p RuleProperties) error {
+// waits for the operation to finish. When it fails, mayExist reports whether this call
+// may have created the rule all the same: Azure accepted the write and its operation
+// did not end well, or a send of the write got no answer. An error answer to a write
+// that was sent once leaves nothing behind, and mayExist is false.
+func (c *Client) CreateRule(ctx context.Context, ruleID string, p RuleProperties) (mayExist bool, err error) {
 	p.ProvisioningState = ""
 	r, err := c.do(ctx, http.MethodPut, c.resourceURL(ruleID), ruleTemplate, map[string]string{"If-None-Match": "*"}, ruleBody{p})
 	if err != nil {
-		return err
+		return r.unanswered, err
 	}
-	return c.wait(ctx, r)
+	return true, c.wait(ctx, r)
 }
 
 // PutRule writes a rule unconditionally and waits for the operation to finish.

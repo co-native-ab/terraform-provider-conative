@@ -23,41 +23,48 @@ Each attempt reads the network security group and then, in this order:
 
 1. fails if an outbound Deny rule has a priority from 100 to 4094, because such a rule would override an Allow rule
    added after it. Keep catch-all Deny rules at 4095 or 4096;
-2. handles a rule with the same name (compared without regard to letter case): an identical outbound Allow rule is
-   adopted (see below), a rule in the `Failed` state is deleted while its etag is unchanged and the attempt
-   starts again, a rule that is still being written is waited for, and any other rule of that name stops the
-   create with "A security rule with this name already exists". A rule that is not yours is never overwritten;
+2. fails with "A security rule with this name already exists" if a rule of the same name exists (compared
+   without regard to letter case), whatever its body. A rule that the create did not write is never adopted,
+   changed or deleted; see "A rule of the same name" below;
 3. takes the lowest outbound priority from 100 to 4094 that no outbound rule uses. Inbound rules do not count;
 4. writes the rule with `If-None-Match: *`, so that the write fails instead of replacing a rule of the same
    name, and waits for Azure to finish.
 
 When another writer took the priority first (`SecurityRuleConflict`) or wrote a rule of the same name
-(`412 Precondition Failed`), the next attempt starts at once. When Azure is busy (`429` or
-`AnotherOperationInProgress`) the next attempt waits a random time below 1, 2, 4, 8, 16 and then 30 seconds.
-The create stops after 30 attempts or when the `create` timeout is reached, and reports Azure's last answer.
-Any other answer stops it at once. An update or a delete that finds Azure busy waits in the same way, with no limit on
-the attempts, until its `update` or `delete` timeout is reached.
+(`412 Precondition Failed`), the next attempt starts after a random pause below one second. When Azure is
+busy (`429`, `503`, `AnotherOperationInProgress`, or an operation that ends with
+`CanceledAndSupersededDueToAnotherOperation`) the next attempt waits a random time below 1, 2, 4, 8, 16 and
+then 30 seconds. The number of attempts has no limit: the create goes on until the `create` timeout is reached,
+and then reports Azure's last answer. Any other answer stops it at once. An update or a delete that finds Azure
+busy waits in the same way until its `update` or `delete` timeout is reached.
 
 A failed create shows one of these summaries:
 
 | Summary | Meaning |
 |---|---|
-| Cannot claim a priority for the security rule | No outbound priority is free, an outbound Deny rule is in the range, or the attempts or the time ran out. |
+| Cannot claim a priority for the security rule | No outbound priority is free, an outbound Deny rule is in the range, or the time ran out. |
 | Azure rejected the security rule | Azure answered the write or its operation with an error, for example for an invalid address prefix. |
-| A security rule with this name already exists | A rule of the same name exists and is not an identical outbound Allow rule. |
+| A security rule with this name already exists | A rule of the same name exists that this create did not write. Import it, or choose another name. |
 | Cannot read the network security group | The group could not be read, for example for lack of permission. |
 | Cannot create the security rule | Azure did not answer (no connection, a request timeout, a broken connection), Terraform was interrupted, or anything else. |
 
 The `If-None-Match: *` condition on a security rule is not documented by Microsoft. It was measured on API
 version `2024-07-01`, which the provider always uses.
 
-### Adopting an identical rule
+### A rule of the same name
 
-If an outbound Allow rule with the same name and the same body (protocol, description, ports, addresses and
-application security groups, with addresses and IDs compared without regard to letter case) already exists,
-the resource takes it over: it records the rule's priority and writes nothing. From then on the resource
-manages that rule, and destroying the resource deletes it. This is also how a create recovers when Azure
-applied the write but the answer was lost.
+The create never takes over a rule it did not write, even an identical one. Another resource instance may be
+about to delete that rule, or another configuration may manage it. To manage an existing rule with this
+resource, import it or move it; see below.
+
+The create's own write is the one exception. When Azure applied the write but the answer was lost, or another
+operation cancelled the write's operation, the create reads the group again and takes the rule it wrote. If
+that write left the rule in the `Failed` state, the create deletes the rule, on the condition that the group's
+etag is unchanged, and writes it again.
+
+A create can fail after its write may have reached Azure, for example when Azure accepted the write and the
+operation could no longer be polled. The error then says that the rule may exist and gives its ID. Check the
+rule, then import it or delete it: the next apply does not adopt it.
 
 ### Changes, drift and letter case
 
@@ -76,14 +83,18 @@ were written. The provider keeps the configured spelling when the values are equ
 Right after an import there is no configured spelling yet, so a case-only difference plans one in-place update
 that writes the configured values; the plan after it is empty.
 
-### Do not use `create_before_destroy`
+### Replacing a rule that keeps its name
 
-These resources adopt an identical outbound Allow rule of the same name. A replacement that keeps the same name and
-group under `create_before_destroy`, for example `terraform apply -replace` or `replace_triggered_by` together
-with `create_before_destroy`, therefore ends with the rule deleted: the new instance adopts the existing rule,
-and the destroy of the old instance then deletes it. Terraform still has the rule in state until the next
-refresh finds it missing. Do not set `create_before_destroy` on these resources. To recreate a rule, change its
-name.
+A replacement that creates the new instance before it destroys the old one fails with "A security rule with
+this name already exists", because the old instance still owns the rule of that name. Nothing changes in
+Azure and the rule stays. This happens when the resource sets `create_before_destroy`, and also when a
+resource that depends on the rule sets it, because Terraform applies `create_before_destroy` to the
+dependencies of a resource that sets it. To replace such a rule, change its name in the same change.
+
+A resource address renamed without a `moved` block is a destroy and a create that Terraform does not order.
+The same applies to a resource moved into a module and to a changed `for_each` key. If the create reads the
+group before the destroy has deleted the rule, the create fails with the same error while the destroy goes
+on. Apply again to create the rule, or add a `moved` block so that nothing is destroyed.
 
 ### Permissions
 
@@ -91,7 +102,7 @@ The identity behind the token needs these Azure RBAC actions on the network secu
 
 | Operation | Actions |
 |---|---|
-| Create | `Microsoft.Network/networkSecurityGroups/read`, `Microsoft.Network/networkSecurityGroups/securityRules/write`, and `Microsoft.Network/networkSecurityGroups/securityRules/delete` to clean up a same-name rule left in the `Failed` state |
+| Create | `Microsoft.Network/networkSecurityGroups/read`, `Microsoft.Network/networkSecurityGroups/securityRules/write`, and `Microsoft.Network/networkSecurityGroups/securityRules/delete` to remove a rule that the create's own write left in the `Failed` state |
 | Refresh, plan and import | `Microsoft.Network/networkSecurityGroups/read`, `Microsoft.Network/networkSecurityGroups/securityRules/read` |
 | Update | `Microsoft.Network/networkSecurityGroups/securityRules/write` |
 | Destroy | `Microsoft.Network/networkSecurityGroups/securityRules/delete` |

@@ -82,6 +82,12 @@ func start(t *testing.T) fixture {
 	return fixture{srv: srv, client: c, rw: rw, sleeps: s, nsg: srv.AddNSG("00000000-0000-0000-0000-000000000000", "network", "shared")}
 }
 
+// createRule is CreateRule for the tests that look at the error only.
+func createRule(c *network.Client, ctx context.Context, ruleID string, p network.RuleProperties) error { //nolint:revive // the client first, as in the call it replaces
+	_, err := c.CreateRule(ctx, ruleID, p)
+	return err
+}
+
 func props(priority int64) network.RuleProperties {
 	return network.RuleProperties{
 		Priority: priority, Direction: "Inbound", Access: "Allow", Protocol: "Tcp",
@@ -117,7 +123,7 @@ func TestRequestsCarryVersionAndOnlyTheirConditions(t *testing.T) {
 		}
 	}
 	rule := f.nsg + "/securityRules/web"
-	if err := f.client.CreateRule(ctx, rule, props(100)); err != nil {
+	if err := createRule(f.client, ctx, rule, props(100)); err != nil {
 		t.Fatal(err)
 	}
 	got, err := f.client.GetRule(ctx, rule)
@@ -215,10 +221,10 @@ func TestNotFoundAndErrors(t *testing.T) {
 	if _, err := f.client.DeleteRule(ctx, gone+"/securityRules/x", ""); !errors.Is(err, network.ErrNotFound) {
 		t.Errorf("delete in a missing group: %v", err)
 	}
-	if err := f.client.CreateRule(ctx, f.nsg+"/securityRules/a", props(100)); err != nil {
+	if err := createRule(f.client, ctx, f.nsg+"/securityRules/a", props(100)); err != nil {
 		t.Fatal(err)
 	}
-	err = f.client.CreateRule(ctx, f.nsg+"/securityRules/b", props(100))
+	err = createRule(f.client, ctx, f.nsg+"/securityRules/b", props(100))
 	var ae *network.APIError
 	if !errors.As(err, &ae) || ae.Status != http.StatusBadRequest || ae.Code != "SecurityRuleConflict" || ae.Message == "" {
 		t.Errorf("conflict: %#v", err)
@@ -229,7 +235,7 @@ func TestNotFoundAndErrors(t *testing.T) {
 	if !strings.Contains(err.Error(), "400 SecurityRuleConflict") {
 		t.Errorf("text: %q", err.Error())
 	}
-	err = f.client.CreateRule(ctx, f.nsg+"/securityRules/A", props(101))
+	err = createRule(f.client, ctx, f.nsg+"/securityRules/A", props(101))
 	if !errors.As(err, &ae) || ae.Status != http.StatusPreconditionFailed {
 		t.Errorf("create of an existing name: %v", err)
 	}
@@ -242,7 +248,7 @@ func TestLostOperationIsNotNotFound(t *testing.T) {
 	ctx := context.Background()
 	rule := f.nsg + "/securityRules/a"
 	for name, write := range map[string]func() error{
-		"create": func() error { return f.client.CreateRule(ctx, rule, props(100)) },
+		"create": func() error { return createRule(f.client, ctx, rule, props(100)) },
 		"update": func() error { return f.client.PutRule(ctx, rule, props(100)) },
 		"delete": func() error { _, err := f.client.DeleteRule(ctx, rule, ""); return err },
 	} {
@@ -271,7 +277,7 @@ func TestLostOperationIsNotNotFound(t *testing.T) {
 func TestFailedOperationCarriesItsCode(t *testing.T) {
 	f := start(t)
 	f.srv.FailOperation("InvalidRequestFormat")
-	err := f.client.CreateRule(context.Background(), f.nsg+"/securityRules/a", props(100))
+	err := createRule(f.client, context.Background(), f.nsg+"/securityRules/a", props(100))
 	var ae *network.APIError
 	if !errors.As(err, &ae) || ae.Status != 0 || ae.Code != "InvalidRequestFormat" {
 		t.Fatalf("got %#v", err)
@@ -284,7 +290,7 @@ func TestFailedOperationCarriesItsCode(t *testing.T) {
 func TestPollingHonoursRetryAfterWithinBounds(t *testing.T) {
 	f := start(t)
 	f.srv.SlowOperation()
-	if err := f.client.CreateRule(context.Background(), f.nsg+"/securityRules/a", props(100)); err != nil {
+	if err := createRule(f.client, context.Background(), f.nsg+"/securityRules/a", props(100)); err != nil {
 		t.Fatal(err)
 	}
 	// first poll after the default pause, the second after the one second the fake asks for
@@ -345,7 +351,7 @@ func TestPollURLOnAnotherHostIsRefused(t *testing.T) {
 					r.Header.Set("Azure-AsyncOperation", target)
 				}
 			}
-			err := f.client.CreateRule(context.Background(), f.nsg+"/securityRules/a", props(100))
+			err := createRule(f.client, context.Background(), f.nsg+"/securityRules/a", props(100))
 			if err == nil || !strings.Contains(err.Error(), "not on the Resource Manager host") {
 				t.Fatalf("got %v", err)
 			}
@@ -364,7 +370,7 @@ func TestLocationIsPolledWhenNoOperationHeader(t *testing.T) {
 			r.Header.Del("Azure-AsyncOperation")
 		}
 	}
-	if err := f.client.CreateRule(context.Background(), f.nsg+"/securityRules/a", props(100)); err != nil {
+	if err := createRule(f.client, context.Background(), f.nsg+"/securityRules/a", props(100)); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(f.srv.Journal.Since(0)); n != 2 {
@@ -375,7 +381,7 @@ func TestLocationIsPolledWhenNoOperationHeader(t *testing.T) {
 func TestDroppedReplyIsSentAgain(t *testing.T) {
 	f := start(t)
 	f.srv.DropNextReply()
-	err := f.client.CreateRule(context.Background(), f.nsg+"/securityRules/a", props(100))
+	err := createRule(f.client, context.Background(), f.nsg+"/securityRules/a", props(100))
 	var ae *network.APIError
 	if !errors.As(err, &ae) || ae.Status != http.StatusPreconditionFailed {
 		t.Fatalf("the repeated create-only write must answer 412, got %v", err)
@@ -385,6 +391,37 @@ func TestDroppedReplyIsSentAgain(t *testing.T) {
 	}
 	if len(f.sleeps.all) != 1 || f.sleeps.all[0] != time.Second {
 		t.Errorf("pauses %v", f.sleeps.all)
+	}
+}
+
+// A failed create reports whether it may have left the rule behind. Only an error
+// answer to a write that was sent once rules that out.
+func TestCreateRuleReportsWhetherTheRuleMayExist(t *testing.T) {
+	for name, c := range map[string]struct {
+		control  func(f fixture)
+		mayExist bool
+	}{
+		"refused": {func(f fixture) { f.srv.FailNext(http.MethodPut, http.StatusBadRequest, "InvalidRequestFormat") }, false},
+		"name taken": {func(f fixture) {
+			f.srv.Seed(f.nsg, azurenetworkfake.Rule{Name: "a", Direction: "Inbound", Access: "Allow", Priority: 300})
+		}, false},
+		"busy":                       {func(f fixture) { f.srv.Busy() }, false},
+		"answer lost, then 412":      {func(f fixture) { f.srv.DropNextReply() }, true},
+		"accepted, operation failed": {func(f fixture) { f.srv.LeaveFailed("InternalServerError") }, true},
+		"accepted, operation lost":   {func(f fixture) { f.srv.LoseOperation() }, true},
+		"never answered":             {func(f fixture) { f.srv.Close() }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := start(t)
+			c.control(f)
+			mayExist, err := f.client.CreateRule(context.Background(), f.nsg+"/securityRules/a", props(100))
+			if err == nil {
+				t.Fatal("the create did not fail")
+			}
+			if mayExist != c.mayExist {
+				t.Errorf("mayExist = %v after %v", mayExist, err)
+			}
+		})
 	}
 }
 
@@ -405,7 +442,7 @@ func TestContextEndsTheWait(t *testing.T) {
 	f.srv.SlowOperation()
 	ctx, cancel := context.WithCancel(context.Background())
 	f.client.SetSleep(func(context.Context, time.Duration) error { cancel(); return context.Canceled })
-	if err := f.client.CreateRule(ctx, f.nsg+"/securityRules/a", props(100)); !errors.Is(err, context.Canceled) {
+	if err := createRule(f.client, ctx, f.nsg+"/securityRules/a", props(100)); !errors.Is(err, context.Canceled) {
 		t.Errorf("got %v", err)
 	}
 }
@@ -413,7 +450,7 @@ func TestContextEndsTheWait(t *testing.T) {
 func TestPathSegmentsAreEscaped(t *testing.T) {
 	f := start(t)
 	nsg := f.srv.AddNSG("00000000-0000-0000-0000-000000000000", "İstanbul ağ", "shared")
-	if err := f.client.CreateRule(context.Background(), nsg+"/securityRules/a", props(100)); err != nil {
+	if err := createRule(f.client, context.Background(), nsg+"/securityRules/a", props(100)); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := f.srv.Rule(nsg + "/securityRules/a"); !ok {
@@ -426,7 +463,7 @@ func TestTokenNeverLogged(t *testing.T) {
 	var buf bytes.Buffer
 	ctx := tflogtest.RootLogger(context.Background(), &buf)
 	rule := f.nsg + "/securityRules/a"
-	_ = f.client.CreateRule(ctx, rule, props(100))
+	_ = createRule(f.client, ctx, rule, props(100))
 	_, _ = f.client.GetRule(ctx, rule)
 	_, _ = f.client.DeleteRule(ctx, rule, "")
 	f.srv.FailNext(http.MethodGet, http.StatusUnauthorized, "InvalidAuthenticationToken")
@@ -436,6 +473,9 @@ func TestTokenNeverLogged(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), token) || strings.Contains(buf.String(), "Bearer") {
 		t.Error("the token is in the log")
+	}
+	if !strings.Contains(buf.String(), `"code":"InvalidAuthenticationToken"`) {
+		t.Errorf("the error code of a refused request is not in the log: %q", buf.String())
 	}
 	if strings.Contains(buf.String(), "shared") {
 		t.Error("the log holds resource names instead of path templates")

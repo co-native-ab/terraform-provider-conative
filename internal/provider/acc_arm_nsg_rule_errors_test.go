@@ -31,25 +31,31 @@ func TestAccARMSameNameDifferentBodyIsNeverOverwritten(t *testing.T) {
 	}
 }
 
-func TestAccARMIdenticalRuleIsAdopted(t *testing.T) {
+// A rule that exists already is someone else's, even when it is identical: create fails
+// and writes nothing, and an import block takes the rule over.
+func TestAccARMIdenticalRuleIsImportedNotAdopted(t *testing.T) {
 	accPreCheck(t)
 	nsg := newNSG(t)
 	acc.AzureNetwork.Seed(nsg, seedRule("WEB", "Inbound", 333))
 	rule := armRule{NSG: nsg}
+	imported := armConfigOf(rule) + fmt.Sprintf("\nimport {\n  to = %s\n  id = %q\n}\n", rule.address(), nsg+"/securityRules/web")
 	mark := armMark()
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: armProviderFactories(),
-		Steps: []resource.TestStep{{
-			PreConfig:       func() { mark = armMark() },
-			ConfigVariables: armVariables(), Config: armConfigOf(rule),
-			Check: resource.ComposeTestCheckFunc(
-				resource.TestCheckResourceAttr(rule.address(), "priority", "333"),
-				armNoWritesSince(&mark),
-			),
-		}},
+		Steps: []resource.TestStep{
+			{ConfigVariables: armVariables(), Config: armConfigOf(rule), ExpectError: errorText(summaryNameTakenText)},
+			{ConfigVariables: armVariables(), Config: armConfigOf(rule), ExpectError: errorText("this resource did not create it")},
+			{
+				ConfigVariables: armVariables(), Config: imported,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(rule.address(), "priority", "333"),
+					armNoWritesSince(&mark),
+				),
+			},
+		},
 		CheckDestroy: func(*terraform.State) error {
 			if _, ok := acc.AzureNetwork.Rule(nsg + "/securityRules/web"); ok {
-				return fmt.Errorf("destroy did not delete the adopted rule")
+				return fmt.Errorf("destroy did not delete the imported rule")
 			}
 			return nil
 		},
@@ -88,11 +94,12 @@ func TestAccARMCreateErrorSummaries(t *testing.T) {
 		{"read refused", "Cannot read the network security group", "AuthorizationFailed", func(string) {
 			acc.AzureNetwork.FailNext(http.MethodGet, http.StatusForbidden, "AuthorizationFailed")
 		}},
-		{"other", "Cannot create the security rule", "AuthorizationFailed", func(nsg string) {
-			r := seedRule("web", "Inbound", 300)
-			r.State = "Failed"
-			acc.AzureNetwork.Seed(nsg, r)
+		{"other", "Cannot create the security rule", "AuthorizationFailed", func(string) {
+			acc.AzureNetwork.LeaveFailed("CanceledAndSupersededDueToAnotherOperation")
 			acc.AzureNetwork.FailNext(http.MethodDelete, http.StatusForbidden, "AuthorizationFailed")
+		}},
+		{"operation lost", "Azure rejected the security rule", "The rule may exist in Azure all the same", func(string) {
+			acc.AzureNetwork.LoseOperation()
 		}},
 	}
 	for _, c := range cases {
@@ -122,28 +129,51 @@ func TestAccARMCreateErrorSummaries(t *testing.T) {
 	}
 }
 
-func TestAccARMFailedRuleIsDeletedConditionallyThenCreated(t *testing.T) {
+// A rule in the Failed state that this create did not write is left alone.
+func TestAccARMFailedRuleOfSomeoneElseIsLeftAlone(t *testing.T) {
 	accPreCheck(t)
 	nsg := newNSG(t)
 	r := seedRule("web", "Inbound", 300)
 	r.State = "Failed"
 	acc.AzureNetwork.Seed(nsg, r)
-	etag := acc.AzureNetwork.Etag(nsg)
+	mark := armMark()
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: armProviderFactories(),
+		Steps: []resource.TestStep{
+			{ConfigVariables: armVariables(), Config: armConfigOf(armRule{NSG: nsg}), ExpectError: errorText(summaryNameTakenText)},
+			{ConfigVariables: armVariables(), Config: armConfigOf(armRule{NSG: nsg}), ExpectError: errorText("provisioning state Failed")},
+		},
+	})
+	if w := acc.AzureNetwork.Journal.WritesSince(mark); len(w) > 0 {
+		t.Errorf("writes: %v", w)
+	}
+	if got, ok := acc.AzureNetwork.Rule(nsg + "/securityRules/web"); !ok || got.State != "Failed" || got.Priority != 300 {
+		t.Errorf("the existing rule changed: %+v, %v", got, ok)
+	}
+}
+
+// When the create's own write leaves the rule in the Failed state, the create deletes
+// it, on the condition that the group has not changed, and writes it again.
+func TestAccARMFailedRuleOfThisCreateIsDeletedConditionallyThenCreated(t *testing.T) {
+	accPreCheck(t)
+	nsg := newNSG(t)
 	rule := armRule{NSG: nsg}
 	mark := armMark()
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: armProviderFactories(),
 		Steps: []resource.TestStep{{
+			PreConfig: func() {
+				mark = armMark()
+				acc.AzureNetwork.LeaveFailed("CanceledAndSupersededDueToAnotherOperation")
+			},
 			ConfigVariables: armVariables(), Config: armConfigOf(rule),
 			Check: resource.ComposeTestCheckFunc(
 				resource.TestCheckResourceAttr(rule.address(), "priority", "100"),
 				func(*terraform.State) error {
 					w := acc.AzureNetwork.Journal.WritesSince(mark)
-					if len(w) != 2 || w[0].Method != http.MethodDelete || w[0].IfMatch != etag || w[1].Method != http.MethodPut || w[1].IfNoneMatch != "*" {
+					if len(w) != 3 || w[0].Method != http.MethodPut || w[1].Method != http.MethodDelete || w[1].IfMatch == "" ||
+						w[2].Method != http.MethodPut || w[2].IfNoneMatch != "*" {
 						return fmt.Errorf("writes %+v", w)
-					}
-					if armPuts(mark) != 1 {
-						return fmt.Errorf("%d PUTs", armPuts(mark))
 					}
 					return nil
 				},

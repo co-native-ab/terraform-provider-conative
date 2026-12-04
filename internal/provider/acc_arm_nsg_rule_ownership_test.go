@@ -86,3 +86,23 @@ resource "terraform_data" "dependent" {
 		},
 	})
 }
+
+// A name is checked at plan time: it becomes a URL path segment, so only the characters
+// Azure allows in a rule name are accepted.
+func TestAccARMRuleNameIsChecked(t *testing.T) {
+	accPreCheck(t)
+	nsg := newNSG(t)
+	mark := armMark()
+	for _, name := range []string{"x/../y", "..", "web rule", "-web"} {
+		resource.Test(t, resource.TestCase{
+			ProtoV6ProviderFactories: armProviderFactories(),
+			Steps: []resource.TestStep{{
+				ConfigVariables: armVariables(), Config: armConfigOf(armRule{NSG: nsg, Name: name}),
+				PlanOnly: true, ExpectError: errorText("must be 1 to 80 characters: letters, digits, underscores, periods and hyphens"),
+			}},
+		})
+	}
+	if r := armRequestsSince(mark); len(r) > 0 {
+		t.Errorf("a refused name reached Azure: %v", r)
+	}
+}

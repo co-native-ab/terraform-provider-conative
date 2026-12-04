@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -179,17 +178,6 @@ func armRequestsSince(mark int) []string {
 		out = append(out, e.String())
 	}
 	return out
-}
-
-// armPuts returns the PUTs since the mark.
-func armPuts(mark int) int {
-	n := 0
-	for _, e := range acc.AzureNetwork.Journal.WritesSince(mark) {
-		if e.Method == http.MethodPut {
-			n++
-		}
-	}
-	return n
 }
 
 // errorText matches an error summary or detail across the line breaks Terraform adds.

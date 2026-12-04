@@ -81,6 +81,36 @@ func TestParseRuleIDRefusesOtherIDs(t *testing.T) {
 	}
 }
 
+func TestCheckRuleName(t *testing.T) {
+	for _, name := range []string{"a", "A1", "allow-https_in.v2", "web_", strings.Repeat("a", 80), "9"} {
+		if err := CheckRuleName(name); err != nil {
+			t.Errorf("%q: %v", name, err)
+		}
+	}
+	for _, name := range []string{
+		"", strings.Repeat("a", 81), "_web", "-web", ".web", "web-", "web.", "a b", "x/../y", "..", ".", "a/b", "a%2Fb", "a?b", "a#b", "wéb",
+	} {
+		if err := CheckRuleName(name); err == nil {
+			t.Errorf("%q is accepted", name)
+		}
+	}
+}
+
+// A segment of dots would name another resource once it is a URL path.
+func TestIDsWithDotSegmentsAreRefused(t *testing.T) {
+	const nsg = "/subscriptions/s/resourceGroups/g/providers/Microsoft.Network/networkSecurityGroups/n"
+	for _, id := range []string{nsg + "/securityRules/..", nsg + "/securityRules/.", strings.Replace(nsg, "/g/", "/../", 1) + "/securityRules/a"} {
+		if _, err := ParseRuleID(id); err == nil {
+			t.Errorf("rule ID %q is accepted", id)
+		}
+	}
+	for _, id := range []string{strings.Replace(nsg, "/g/", "/../", 1), nsg[:len(nsg)-1] + ".."} {
+		if _, err := ParseNSGID(id); err == nil {
+			t.Errorf("group ID %q is accepted", id)
+		}
+	}
+}
+
 func TestParseNSGID(t *testing.T) {
 	id, err := ParseNSGID(nsgPath)
 	if err != nil {

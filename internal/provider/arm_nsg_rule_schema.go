@@ -74,9 +74,8 @@ func (r *armNSGRuleResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"The create-only write relies on Azure behaviour that Microsoft does not document (the `If-None-Match: *` "+
 			"condition on a security rule), measured on API version `%[4]s`. "+
 			"Only %[1]s Allow rules are supported, and the create fails while an %[1]s Deny rule has a priority from "+
-			"%[2]d to %[3]d. If an identical %[1]s Allow rule of the same name already exists, it is adopted: the "+
-			"resource takes its priority, writes nothing, and from then on manages it, so destroying the resource "+
-			"deletes that rule.",
+			"%[2]d to %[3]d. A rule of the same name that already exists is never adopted or changed, even when it "+
+			"is identical: the create fails, and the rule can be imported.",
 			dir, nsgrule.MinPriority, nsgrule.MaxPriority, network.APIVersion),
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -92,10 +91,11 @@ func (r *armNSGRuleResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				PlanModifiers: identity,
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The rule's name, 1 to 80 characters. Changing it replaces the rule; a change in " +
+				MarkdownDescription: "The rule's name: 1 to 80 letters, digits, underscores, periods and hyphens, starting " +
+					"with a letter or digit and ending with a letter, digit or underscore. Changing it replaces the rule; a change in " +
 					"letter case only is not a change.",
 				Required:      true,
-				Validators:    []validator.String{checkString("must be 1 to 80 characters", lengthBetween(1, 80))},
+				Validators:    []validator.String{checkString("must be a name Azure accepts for a security rule", nsgrule.CheckRuleName)},
 				PlanModifiers: identity,
 			},
 			"priority": schema.Int64Attribute{
