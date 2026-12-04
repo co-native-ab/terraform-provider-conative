@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/co-native-ab/terraform-provider-conative/internal/acctest/fakehttp"
 )
@@ -72,6 +73,7 @@ type Server struct {
 	failOp    string
 	slowOp    bool
 	loseOp    bool
+	delays    map[string]time.Duration
 }
 
 // Start serves the fake over HTTPS. Only requests with the bearer token are accepted.
@@ -260,12 +262,24 @@ func (s *Server) SlowOperation() { s.mu.Lock(); s.slowOp = true; s.mu.Unlock() }
 // Azure no longer knows would.
 func (s *Server) LoseOperation() { s.mu.Lock(); s.loseOp = true; s.mu.Unlock() }
 
+// Delay makes every request with the method wait for d before it is handled, as a slow
+// network would. A zero d removes the delay.
+func (s *Server) Delay(method string, d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.delays == nil {
+		s.delays = map[string]time.Duration{}
+	}
+	s.delays[method] = d
+}
+
 // Reset removes every group and clears every control.
 func (s *Server) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nsgs = map[string]*nsg{}
 	s.failNext, s.busy, s.throttle, s.drop, s.beforePut, s.failOp, s.slowOp, s.loseOp = nil, 0, false, false, nil, "", false, false
+	s.delays = nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -302,6 +316,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	if !valid {
 		apiError(w, http.StatusNotFound, "NotFound", "unknown path")
 		return
+	}
+	s.mu.Lock()
+	delay := s.delays[r.Method]
+	s.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
 	}
 	if r.Method == http.MethodPut {
 		s.mu.Lock()
