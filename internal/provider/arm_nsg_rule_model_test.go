@@ -6,6 +6,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -293,4 +294,25 @@ func (m armNSGRuleModel) withLiveT(t *testing.T, ctx context.Context, live netwo
 		t.Fatal(d)
 	}
 	return out
+}
+
+func TestRuleNameIsValidatedInTheSchema(t *testing.T) {
+	ctx := context.Background()
+	var sr resource.SchemaResponse
+	(&armNSGRuleResource{direction: nsgrule.Inbound}).Schema(ctx, resource.SchemaRequest{}, &sr)
+	attr, ok := sr.Schema.Attributes["name"].(schema.StringAttribute)
+	if !ok {
+		t.Fatal("name must be a string attribute")
+	}
+	for in, valid := range map[string]bool{
+		"web": true, "allow-https_443.v2": true, "x/../y": false, "a b": false, "-web": false, "web-": false, "": false,
+	} {
+		var resp validator.StringResponse
+		for _, v := range attr.Validators {
+			v.ValidateString(ctx, validator.StringRequest{ConfigValue: types.StringValue(in)}, &resp)
+		}
+		if got := !resp.Diagnostics.HasError(); got != valid {
+			t.Errorf("%q: valid = %v, want %v", in, got, valid)
+		}
+	}
 }

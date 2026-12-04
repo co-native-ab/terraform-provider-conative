@@ -855,6 +855,9 @@ func TestClaimEndsWhenAPauseFails(t *testing.T) {
 	for name, setup := range map[string]func(f *fixture){
 		"back-off": func(f *fixture) { f.srv.Busy() },
 		"wait":     func(f *fixture) { f.lostReplyLeaves("Updating") },
+		"lost race": func(f *fixture) {
+			f.srv.BeforePut(func() { f.srv.Seed(f.nsg, seeded("rival", "Inbound", 100)) })
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := start(t)

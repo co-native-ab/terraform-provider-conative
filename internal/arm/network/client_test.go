@@ -406,7 +406,8 @@ func TestCreateRuleReportsWhetherTheRuleMayExist(t *testing.T) {
 			f.srv.Seed(f.nsg, azurenetworkfake.Rule{Name: "a", Direction: "Inbound", Access: "Allow", Priority: 300})
 		}, false},
 		"busy":                       {func(f fixture) { f.srv.Busy() }, false},
-		"server error":               {func(f fixture) { f.srv.FailNext(http.MethodPut, http.StatusServiceUnavailable, "ServiceUnavailable") }, true},
+		"unavailable":                {func(f fixture) { f.srv.FailNext(http.MethodPut, http.StatusServiceUnavailable, "ServiceUnavailable") }, true},
+		"server error":               {func(f fixture) { f.srv.FailNext(http.MethodPut, http.StatusInternalServerError, "InternalServerError") }, true},
 		"answer lost, then 412":      {func(f fixture) { f.srv.DropNextReply() }, true},
 		"accepted, operation failed": {func(f fixture) { f.srv.LeaveFailed("InternalServerError") }, true},
 		"accepted, operation lost":   {func(f fixture) { f.srv.LoseOperation() }, true},
