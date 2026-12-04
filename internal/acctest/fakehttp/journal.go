@@ -16,6 +16,11 @@ type Entry struct {
 	Method  string
 	Path    string
 	IsWrite bool
+	// IfNoneMatch, IfMatch and APIVersion are the request's conditional headers and its
+	// api-version query value, for fakes that record them with RecordRequest.
+	IfNoneMatch string
+	IfMatch     string
+	APIVersion  string
 }
 
 func (e Entry) String() string { return e.Method + " " + e.Path }
@@ -32,6 +37,17 @@ func (j *Journal) Record(method, path string, write bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.entries = append(j.entries, Entry{Method: method, Path: path, IsWrite: write})
+}
+
+// RecordRequest adds a request with its conditional headers and api-version.
+func (j *Journal) RecordRequest(r *http.Request, write bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.entries = append(j.entries, Entry{
+		Method: r.Method, Path: r.URL.Path, IsWrite: write,
+		IfNoneMatch: r.Header.Get("If-None-Match"), IfMatch: r.Header.Get("If-Match"),
+		APIVersion: r.URL.Query().Get("api-version"),
+	})
 }
 
 // Mark returns a position to pass to Since or WritesSince later.

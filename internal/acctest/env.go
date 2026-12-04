@@ -13,6 +13,7 @@ import (
 
 	"github.com/co-native-ab/terraform-provider-conative/internal/acctest/acmefake"
 	"github.com/co-native-ab/terraform-provider-conative/internal/acctest/azurednsfake"
+	"github.com/co-native-ab/terraform-provider-conative/internal/acctest/azurenetworkfake"
 	"github.com/co-native-ab/terraform-provider-conative/internal/acctest/cloudflarefake"
 	"github.com/co-native-ab/terraform-provider-conative/internal/acctest/dnsstore"
 	"github.com/co-native-ab/terraform-provider-conative/internal/acctest/fakehttp"
@@ -47,6 +48,9 @@ type Env struct {
 	KeyVault   *keyvaultfake.Server
 	AzureDNS   *azurednsfake.Server
 	Cloudflare *cloudflarefake.Server
+	// AzureNetwork is the fake of the Resource Manager network API. It accepts
+	// ResourceManagerToken.
+	AzureNetwork *azurenetworkfake.Server
 	// KeyVaultToken, ResourceManagerToken and CloudflareToken are random tokens of the
 	// shape of real ones, so that tests can search for them. Each fake rejects the others.
 	KeyVaultToken        string
@@ -98,6 +102,7 @@ func SetupEnv() (*Env, error) {
 	}
 	e.AzureDNS = azurednsfake.Start(e.Certs.Server, e.ResourceManagerToken, e.DNS)
 	e.Cloudflare = cloudflarefake.Start(e.Certs.Server, e.DNS)
+	e.AzureNetwork = azurenetworkfake.Start(e.Certs.Server, e.ResourceManagerToken)
 	return e, nil
 }
 
@@ -176,9 +181,9 @@ func ServerName(p *tdsproxy.Proxy) string {
 	return fmt.Sprintf("localhost:%d", port)
 }
 
-// Mark is a position in the request journals of the four fakes, and in the list of
-// requests the Key Vault fake refused for a missing data action.
-type Mark struct{ acme, keyVault, azureDNS, cloudflare, forbidden int }
+// Mark is a position in the request journals of the fakes, and in the list of requests
+// the Key Vault fake refused for a missing data action.
+type Mark struct{ acme, keyVault, azureDNS, cloudflare, forbidden, azureNetwork int }
 
 // ACMEPosition is the position in the certificate authority's journal.
 func (m Mark) ACMEPosition() int { return m.acme }
@@ -189,16 +194,22 @@ func (m Mark) AzureDNSPosition() int { return m.azureDNS }
 // CloudflarePosition is the position in the Cloudflare journal.
 func (m Mark) CloudflarePosition() int { return m.cloudflare }
 
+// AzureNetworkPosition is the position in the Azure network journal.
+func (m Mark) AzureNetworkPosition() int { return m.azureNetwork }
+
 // Mark returns the current position of every journal.
 func (e *Env) Mark() Mark {
-	return Mark{e.ACME.Journal.Mark(), e.KeyVault.Journal.Mark(), e.AzureDNS.Journal.Mark(), e.Cloudflare.Journal.Mark(), e.KeyVault.ForbiddenMark()}
+	return Mark{
+		e.ACME.Journal.Mark(), e.KeyVault.Journal.Mark(), e.AzureDNS.Journal.Mark(), e.Cloudflare.Journal.Mark(),
+		e.KeyVault.ForbiddenMark(), e.AzureNetwork.Journal.Mark(),
+	}
 }
 
 // ForbiddenSince lists the Key Vault requests since the mark that were refused with 403
 // because the caller lacked the data action.
 func (e *Env) ForbiddenSince(m Mark) []string { return e.KeyVault.ForbiddenSince(m.forbidden) }
 
-// WritesSince lists, across the four fakes, the requests since the mark that changed
+// WritesSince lists, across the fakes, the requests since the mark that changed
 // something. Reads (including Key Vault sign operations and ACME account lookups) are
 // not listed.
 func (e *Env) WritesSince(m Mark) []string {
@@ -212,6 +223,7 @@ func (e *Env) WritesSince(m Mark) []string {
 	add("keyvault", e.KeyVault.Journal.WritesSince(m.keyVault))
 	add("azuredns", e.AzureDNS.Journal.WritesSince(m.azureDNS))
 	add("cloudflare", e.Cloudflare.Journal.WritesSince(m.cloudflare))
+	add("azurenetwork", e.AzureNetwork.Journal.WritesSince(m.azureNetwork))
 	return out
 }
 
@@ -227,6 +239,7 @@ func (e *Env) RequestsSince(m Mark) []string {
 	add("keyvault", e.KeyVault.Journal.Since(m.keyVault))
 	add("azuredns", e.AzureDNS.Journal.Since(m.azureDNS))
 	add("cloudflare", e.Cloudflare.Journal.Since(m.cloudflare))
+	add("azurenetwork", e.AzureNetwork.Journal.Since(m.azureNetwork))
 	return out
 }
 
@@ -244,6 +257,9 @@ func (e *Env) Close() {
 	}
 	if e.Cloudflare != nil {
 		e.Cloudflare.Close()
+	}
+	if e.AzureNetwork != nil {
+		e.AzureNetwork.Close()
 	}
 	if e.proxy != nil {
 		_ = e.proxy.Close()

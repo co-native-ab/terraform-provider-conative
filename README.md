@@ -18,6 +18,11 @@ Azure DNS and Cloudflare. Key Vault generates the certificate's private key, so 
 or the state, and renewal adds a new version to the same Key Vault certificate. Existing Key Vault
 certificates can be imported. See the [ACME guide](docs/guides/acme-certificates-in-key-vault.md).
 
+The third area is **Azure Resource Manager** (`arm`): inbound and outbound Allow rules in a shared network
+security group that pick the lowest free priority themselves, so that several configurations can add rules to
+the same group without agreeing on priorities. Existing rules can be imported, or moved from `azapi_resource`
+and `azurerm_network_security_rule` with a `moved` block.
+
 | Type | Name |
 | --- | --- |
 | Resource | `conative_azuresql_database_user` |
@@ -25,6 +30,8 @@ certificates can be imported. See the [ACME guide](docs/guides/acme-certificates
 | Resource | `conative_azuresql_database_permission` |
 | Resource | `conative_acme_registration` |
 | Resource | `conative_acme_certificate` |
+| Resource | `conative_arm_nsg_inbound_allow_rule` |
+| Resource | `conative_arm_nsg_outbound_allow_rule` |
 | Data source | `conative_azuresql_database_user` |
 | Data source | `conative_azuresql_database_users` |
 
@@ -120,7 +127,9 @@ resource "conative_acme_certificate" "example" {
 
 See [`docs/`](docs/index.md) for the provider, every resource and data source, and a
 guide to [Azure SQL](docs/guides/azure-sql-entra-principals.md) (sign-in, user creation, import and retries)
-and to [ACME certificates](docs/guides/acme-certificates-in-key-vault.md).
+and to [ACME certificates](docs/guides/acme-certificates-in-key-vault.md). The network security group rules
+are described in [`conative_arm_nsg_inbound_allow_rule`](docs/resources/arm_nsg_inbound_allow_rule.md) and
+[`conative_arm_nsg_outbound_allow_rule`](docs/resources/arm_nsg_outbound_allow_rule.md).
 
 ## Requirements
 
@@ -132,6 +141,9 @@ and to [ACME certificates](docs/guides/acme-certificates-in-key-vault.md).
   `https://vault.azure.net/.default` and, for Azure DNS, `https://management.azure.com/.default`. The
   DNS propagation check needs direct UDP and TCP access to port 53 of the zone's name servers; behind a
   DNS-intercepting proxy set `dns_propagation_check = false` in the `acme` settings.
+- For the `arm` resources: a Microsoft Entra access token for `https://management.azure.com/.default` in
+  `arm.access_token`, with permission to read the network security group and to write and delete its
+  security rules; Terraform 1.8 or later to move a rule from azapi or azurerm.
 
 ## Development
 

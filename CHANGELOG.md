@@ -5,6 +5,33 @@ All notable changes to this project are documented in this file. The format is b
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0.0, an incompatible change
 bumps the minor version.
 
+## Unreleased
+
+### Added
+
+- `conative_arm_nsg_inbound_allow_rule` and `conative_arm_nsg_outbound_allow_rule`: Allow rules in an Azure
+  network security group that pick their own priority. Create takes the lowest free priority of the rule's
+  direction from 100 to 4094 with a create-only write and tries again when another writer takes it first, so
+  several configurations can add rules to one shared group at the same time. A rule of the same name
+  that already exists is never adopted or changed; it can be imported. Update, import and destroy are supported. The create-only write relies on Azure behaviour that
+  Microsoft does not document, measured on API version `2024-07-01`.
+- The `arm` provider setting, with `access_token`: a Microsoft Entra token for
+  `https://management.azure.com/.default`, required only when an `arm` resource is used.
+- `moved` blocks from `azapi_resource` and `azurerm_network_security_rule` into both resources (Terraform 1.8 or
+  later): the rule keeps its priority and nothing is written to Azure.
+- A `name` or `network_security_group_id` that is known only after apply is planned as an update in place. When
+  it turns out to differ, the apply stops before any write and the next plan replaces the rule. A replacement
+  that creates the new rule before it destroys the old one, as under `create_before_destroy`, fails with "A
+  security rule with this name already exists" and leaves the rule in place.
+- A create whose write may have reached Azure before it failed says that the rule may exist and gives its ID.
+- A `moved` block for a rule that does not exist in Azure is refused with "Cannot move the security rule"
+  instead of dropping the resource from state.
+- Create, update and destroy wait out a busy group (`429`, `503`, `AnotherOperationInProgress` or an operation
+  superseded by another one) until their timeout, and the
+  error at the timeout names Azure's last busy answer.
+- A create that got no answer from Azure, or that Terraform interrupted, reports "Cannot create the security
+  rule" rather than "Azure rejected the security rule" or that the time ran out.
+
 ## 0.2.3 (2026-11-21)
 
 ### Changed

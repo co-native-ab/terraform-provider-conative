@@ -73,6 +73,16 @@ instead. Each fake keeps a journal of the requests it received, which the tests 
 state-only update wrote nothing, and the tests search the state, saved plans and trace logs for every token
 and private key the fakes hold.
 
+### Azure Resource Manager tests
+
+The acceptance tests of the network security group rules run the provider against
+`internal/acctest/azurenetworkfake`, a fake of the parts of the Resource Manager network API the provider
+uses: network security groups and their security rules, conditional writes (`If-None-Match`, `If-Match`), an
+etag per group that changes on every write, priorities unique per direction, long-running operations, and
+controls that make the next request fail in a chosen way (busy, throttled, a dropped reply, a failed or lost
+operation). It serves HTTPS and keeps a journal like the fakes above. Running only these tests
+(`-run TestAccARM`) never starts a container.
+
 If a run is killed, a container named `conative-acc-*` can be left behind; remove it with
 `docker rm -f`.
 
@@ -132,6 +142,10 @@ ID may be added: the caller supplies the access token, and CI fails if such a pa
   inspecting certificates) are pure functions in `internal/acme`, the second pure core; the clients for
   Key Vault, Azure DNS, Cloudflare and the DNS check live in subpackages and make no decisions.
 - Talking to the database lives in `internal/azuresql/sqlclient` and makes no decisions.
+- The Azure Resource Manager resources keep their decisions in `internal/arm/nsgrule`: parsing IDs,
+  comparing rule bodies, choosing a free priority, classifying Azure's answers and the claim loop. It does no
+  network, file-system or clock access of its own; lint rules enforce it. Requests to Azure go through
+  `internal/arm/network`, a small client that makes no decisions.
 - Identifiers in T-SQL are always bracket-quoted with `]` doubled, values are always passed as parameters,
   and role and permission names are checked against allowlists before a statement is built. Add a test
   with hostile names for every new statement.
