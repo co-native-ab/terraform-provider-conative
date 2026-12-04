@@ -316,13 +316,14 @@ type ruleBody struct {
 // CreateRule writes a rule only if no rule of that name exists (If-None-Match: *), and
 // waits for the operation to finish. When it fails, mayExist reports whether this call
 // may have created the rule all the same: Azure accepted the write and its operation
-// did not end well, or a send of the write got no answer. An error answer to a write
-// that was sent once leaves nothing behind, and mayExist is false.
+// did not end well, a send of the write got no answer, or the answer is a server error
+// (500 and above), which can follow a write that was applied. Any other error answer
+// to a write that was sent once leaves nothing behind, and mayExist is false.
 func (c *Client) CreateRule(ctx context.Context, ruleID string, p RuleProperties) (mayExist bool, err error) {
 	p.ProvisioningState = ""
 	r, err := c.do(ctx, http.MethodPut, c.resourceURL(ruleID), ruleTemplate, map[string]string{"If-None-Match": "*"}, ruleBody{p})
 	if err != nil {
-		return r.unanswered, err
+		return r.unanswered || r.status >= http.StatusInternalServerError, err
 	}
 	return true, c.wait(ctx, r)
 }

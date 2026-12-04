@@ -154,9 +154,8 @@ func TestClaimRetriesAConflictAfterAShortPause(t *testing.T) {
 	}
 }
 
-// A lost race does not count towards a limit of attempts: the claim goes on until its
-// time runs out.
-func TestClaimKeepsRacingUntilTheDeadline(t *testing.T) {
+// A lost race does not count towards a limit of attempts.
+func TestClaimLosesManyRacesWithoutGivingUp(t *testing.T) {
 	f := start(t)
 	const lost = 50
 	n := 0
@@ -307,8 +306,8 @@ func TestClaimBacksOffWhenTheConditionalDeleteLoses(t *testing.T) {
 	if err != nil || p != 100 {
 		t.Fatalf("got %d, %v", p, err)
 	}
-	if len(f.waits) != 2 || f.waits[1] != 2*time.Second {
-		t.Errorf("waits %v, want a backoff after the failed operation and a longer one after the lost delete", f.waits)
+	if len(f.waits) != 3 || f.waits[1] != 2*time.Second || f.waits[2] != 4*time.Second {
+		t.Errorf("waits %v, want growing backoffs after the failed operation, the lost delete and the delete", f.waits)
 	}
 }
 
@@ -503,6 +502,83 @@ func TestClaimBacksOffWhenUnavailableOrSuperseded(t *testing.T) {
 				t.Errorf("waits %v, want one backoff", f.waits)
 			}
 		})
+	}
+}
+
+// Once the claim has deleted the rule its write left, a rule of the name that shows up
+// is someone else's, even an identical one at the priority the claim wrote.
+func TestClaimLeavesARuleWrittenAfterItDeletedItsOwn(t *testing.T) {
+	f := start(t)
+	f.srv.LeaveFailed(superseded)
+	c := f.claimer(nsgrule.Inbound)
+	deleted := false
+	c.Sleep = func(ctx context.Context, _ time.Duration) error {
+		if _, ok := f.srv.Rule(f.nsg + "/securityRules/web"); !ok && !deleted {
+			deleted = true
+			f.srv.Seed(f.nsg, seeded("web", "Inbound", 100))
+		}
+		return ctx.Err()
+	}
+	_, err := c.Claim(context.Background(), f.nsg, "web", rule())
+	if kindOf(t, err) != nsgrule.KindNameTaken || !strings.Contains(err.Error(), "this resource did not create it") {
+		t.Fatalf("got %v", err)
+	}
+	if !deleted {
+		t.Fatal("the claim never paused after its delete; the test does not show the case")
+	}
+	if strings.Contains(err.Error(), "may exist") {
+		t.Errorf("the claim deleted its rule, but says it may exist: %v", err)
+	}
+	if r, ok := f.srv.Rule(f.nsg + "/securityRules/web"); !ok || r.State == "Failed" {
+		t.Errorf("the other rule changed: %+v, %v", r, ok)
+	}
+}
+
+// A write that got no answer may have created the rule, at the priority it asked for.
+// An identical rule at another priority is someone else's.
+func TestClaimLeavesARuleAtAPriorityItDidNotWrite(t *testing.T) {
+	f := start(t)
+	hc := f.certs.HTTPClient()
+	first := true
+	hc.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPut && first {
+			first = false
+			f.srv.Seed(f.nsg, seeded("web", "Inbound", 250))
+			return nil, io.ErrUnexpectedEOF
+		}
+		return f.certs.HTTPClient().Transport.RoundTrip(r)
+	})
+	client, err := network.New(f.srv.URL, token, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetSleep(func(ctx context.Context, _ time.Duration) error { return ctx.Err() })
+	c := f.claimer(nsgrule.Inbound)
+	c.Client = client
+	_, err = c.Claim(context.Background(), f.nsg, "web", rule())
+	if kindOf(t, err) != nsgrule.KindNameTaken || !strings.Contains(err.Error(), "this resource did not create it") {
+		t.Fatalf("got %v", err)
+	}
+	if r, ok := f.srv.Rule(f.nsg + "/securityRules/web"); !ok || r.Priority != 250 {
+		t.Errorf("the other rule changed: %+v, %v", r, ok)
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A server error can follow a write that Azure applied: the claim takes the rule it
+// finds at the priority it wrote.
+func TestClaimAdoptsItsRuleAfterAServerErrorToAnAppliedWrite(t *testing.T) {
+	f := start(t)
+	f.srv.BeforePut(func() {
+		f.srv.Seed(f.nsg, seeded("web", "Inbound", 100))
+		f.srv.FailNext(http.MethodPut, http.StatusServiceUnavailable, "ServiceUnavailable")
+	})
+	p, err := f.claimer(nsgrule.Inbound).Claim(context.Background(), f.nsg, "web", rule())
+	if err != nil || p != 100 {
+		t.Fatalf("got %d, %v", p, err)
 	}
 }
 

@@ -77,7 +77,7 @@ func TestDecide(t *testing.T) {
 		}
 		for _, c := range cases {
 			t.Run(d+"/"+c.name+"/not written by the claim", func(t *testing.T) {
-				a := Decide(network.NSG{Rules: c.rules}, "web", wanted(dir), dir, false)
+				a := Decide(network.NSG{Rules: c.rules}, "web", wanted(dir), dir, nil)
 				// A rule of the wanted name and body is the claim's own only when a write of
 				// the claim may have created it.
 				if !strings.HasPrefix(c.name, "same name, same body") {
@@ -93,8 +93,17 @@ func TestDecide(t *testing.T) {
 					t.Errorf("error %q does not name the state %s", a.Err.Error(), state)
 				}
 			})
+			t.Run(d+"/"+c.name+"/written at another priority", func(t *testing.T) {
+				if !strings.HasPrefix(c.name, "same name, same body") {
+					return
+				}
+				a := Decide(network.NSG{Rules: c.rules}, "web", wanted(dir), dir, Written{301: true})
+				if a.Kind != ActFail || a.Err.Kind != KindNameTaken {
+					t.Fatalf("action = %v (%v), want a refusal: the claim wrote at 301, the rule is at 300", a.Kind, a.Err)
+				}
+			})
 			t.Run(d+"/"+c.name, func(t *testing.T) {
-				a := Decide(network.NSG{Rules: c.rules}, "web", wanted(dir), dir, true)
+				a := Decide(network.NSG{Rules: c.rules}, "web", wanted(dir), dir, Written{300: true})
 				if a.Kind != c.kind {
 					t.Fatalf("action = %v (%v), want %v", a.Kind, a.Err, c.kind)
 				}

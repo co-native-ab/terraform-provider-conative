@@ -53,14 +53,15 @@ func (c *Claimer) Claim(ctx context.Context, nsgID, name string, p network.RuleP
 	ruleID := RuleIDFor(nsgID, name)
 
 	var last error
-	// wrote is set once a write of this claim may have created the rule.
-	wrote := false
+	// wrote holds the priorities of the writes of this claim that may have created the
+	// rule. It is emptied when the claim deletes that rule.
+	wrote := Written{}
 	// backoffs counts the growing pauses so far.
 	backoffs := 0
 	// left adds, to the error that ends a claim after such a write, that the rule may exist.
 	left := func(err error) error {
 		var ce *ClaimError
-		if !wrote || !errors.As(err, &ce) {
+		if len(wrote) == 0 || !errors.As(err, &ce) {
 			return err
 		}
 		return &ClaimError{Kind: ce.Kind, Err: fmt.Errorf(
@@ -120,6 +121,13 @@ func (c *Claimer) Claim(ctx context.Context, nsgID, name string, p network.RuleP
 				if stop := retry(err, StepDelete); stop != nil {
 					return 0, stop
 				}
+				continue
+			}
+			// The rule this claim wrote is gone: a rule of the name that shows up now is
+			// someone else's. The pause gives a read that lags behind the delete time.
+			clear(wrote)
+			if stop := backoff(); stop != nil {
+				return 0, stop
 			}
 		case ActCreate:
 			p.Priority = act.Priority
@@ -127,7 +135,9 @@ func (c *Claimer) Claim(ctx context.Context, nsgID, name string, p network.RuleP
 			if err == nil {
 				return act.Priority, nil
 			}
-			wrote = wrote || mayExist
+			if mayExist {
+				wrote[act.Priority] = true
+			}
 			if stop := retry(err, StepCreate); stop != nil {
 				return 0, stop
 			}

@@ -50,6 +50,10 @@ const (
 	ActCreate
 )
 
+// Written is the set of priorities at which writes of one claim may have created its
+// rule.
+type Written map[int64]bool
+
 // Action is the decision of one claim attempt.
 type Action struct {
 	Kind     ActionKind
@@ -74,11 +78,12 @@ func IsAllow(r network.RuleProperties, dir Direction) bool {
 // direction in the claim range, then a rule of the same name, then the lowest free
 // priority.
 //
-// wrote says that an earlier write of this claim may have created the rule. Only then
-// is a rule of the same name this claim's to adopt, wait for or delete. Any other rule
-// of the name belongs to someone else, whatever its body: another resource instance
-// may be about to delete it, or another configuration may manage it.
-func Decide(nsg network.NSG, name string, want Body, dir Direction, wrote bool) Action {
+// wrote holds the priorities of the earlier writes of this claim that may have created
+// the rule. Only a rule of the same name at one of them is this claim's to adopt, wait
+// for or delete. Any other rule of the name belongs to someone else, whatever its
+// body: another resource instance may be about to delete it, or another configuration
+// may manage it.
+func Decide(nsg network.NSG, name string, want Body, dir Direction, wrote Written) Action {
 	if deny, ok := lowestDeny(nsg.Rules, dir); ok {
 		return fail(KindPriority,
 			"the %s Deny rule %q at priority %d would override any Allow rule added after it; "+
@@ -120,14 +125,14 @@ func lowestDeny(rules []network.Rule, dir Direction) (network.Rule, bool) {
 	return found, ok
 }
 
-func decideSameName(r network.Rule, want Body, dir Direction, wrote bool) Action {
+func decideSameName(r network.Rule, want Body, dir Direction, wrote Written) Action {
 	p := r.Properties
 	switch {
 	case !IsAllow(p, dir):
 		return fail(KindNameTaken, "rule exists but is not an %s Allow rule: %q is an %s %s rule", dir.Lower(), r.Name, p.Direction, p.Access)
 	case !BodyOf(p).Equal(want):
 		return fail(KindNameTaken, "a different rule named %q already exists; it is never overwritten", r.Name)
-	case !wrote:
+	case !wrote[p.Priority]:
 		return fail(KindNameTaken,
 			"the rule %q already exists (provisioning state %s) and this resource did not create it, so it is "+
 				"neither adopted nor changed. To manage it with this resource, import it by its ID. If another "+
